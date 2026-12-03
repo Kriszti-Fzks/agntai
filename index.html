@@ -934,11 +934,54 @@ async function storageGetBase64(path) {
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ── Structured lead fields (migration 20261203000000_lead_structured_dates.sql) ──
+// notes_updated_at, next_step_updated_at, follow_up_date, lease_end, referrer, contract_deadlines.
+// The app must work BEFORE and AFTER that migration is applied: it detects the columns on load
+// (from the rows themselves, else one tiny probe) and silently falls back to the old behavior
+// when they are missing. null = not known yet, true = columns exist, false = they don't.
+const _LEAD_NEW_COLS = ['notes_updated_at','next_step_updated_at','follow_up_date','lease_end','referrer','contract_deadlines'];
+function leadColsReady(){ try { return window._LEAD_COLS_OK === true; } catch(e) { return false; } }
+function _isMissingColumnError(err){
+  if(!err) return false;
+  const msg = String(err.message||err.details||'');
+  return err.code==='42703' || err.code==='PGRST204' || /column .*(does not exist|not found)|could not find the .* column|schema cache/i.test(msg);
+}
+async function _probeLeadCols(){
+  try {
+    const { error } = await db.from('leads').select(_LEAD_NEW_COLS.join(',')).limit(1);
+    if(!error) window._LEAD_COLS_OK = true;
+    else if(_isMissingColumnError(error)) window._LEAD_COLS_OK = false;
+    // any other error (network/auth): stay unknown, try again on the next load
+  } catch(e) {}
+  return leadColsReady();
+}
+function _noteLeadColsFromRows(rows){
+  if(rows && rows.length){ window._LEAD_COLS_OK = _LEAD_NEW_COLS.every(c => c in rows[0]); return; }
+}
+function _normISODate(v){ const t = String(v||'').slice(0,10); return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : ''; }
+function _normDeadlines(v){
+  let arr = v;
+  if(typeof arr === 'string'){ try { arr = JSON.parse(arr); } catch(e) { arr = []; } }
+  if(!Array.isArray(arr)) return [];
+  return arr.map(d => d && typeof d==='object' ? {label: String(d.label||'').trim(), type: String(d.type||'').trim(), date: _normISODate(d.date)} : null).filter(d => d && d.date);
+}
+// DB row → the new lead fields (only when the columns exist, else nothing is added)
+function _leadStructuredFromRow(r){
+  if(!r || !_LEAD_NEW_COLS.every(c => c in r)) return {};
+  return {
+    followUpDate: _normISODate(r.follow_up_date), leaseEnd: _normISODate(r.lease_end), referrer: r.referrer||'',
+    contractDeadlines: _normDeadlines(r.contract_deadlines),
+    notesUpdatedAt: r.notes_updated_at||null, nextStepUpdatedAt: r.next_step_updated_at||null,
+  };
+}
+
 async function dbLoadLeads() {
   const { data:{ user } } = await db.auth.getUser();
   if(!user) return [];
   const { data, error } = await db.from('leads').select('*').eq('agent_id', user.id).order('created_at', { ascending: false });
   if (error) { console.error('Load error:', error); return []; }
+  _noteLeadColsFromRows(data);
+  if(!data.length && window._LEAD_COLS_OK == null) await _probeLeadCols();
   const rows = data.map(r => ({
     id: r.id, name: r.name, phone: r.phone||'', email: r.email||'',
     source: (r.source==='Lead Generation'?'Lead Gen':r.source)||'Other', type: r.type||'Buyer', stage: r.stage||'New',
@@ -956,6 +999,7 @@ async function dbLoadLeads() {
     sphereCategory: r.sphere_category||null,
     isDemo: r.is_demo||false,
     createdAt: r.created_at||null, // AG-094/097: anchor for relative dates in notes / Next Step (read-only)
+    ..._leadStructuredFromRow(r),
   }));
   rows.forEach(_trackLoadedLeadText);
   try { window._AGNTAI_LEAD_NAMES = rows.map(x => x.name).filter(Boolean); } catch(e) {} // AG-093–104 validator: other leads' names
@@ -983,6 +1027,7 @@ async function dbLoadLead(leadId) {
     sphereCategory: r.sphere_category||null,
     isDemo: r.is_demo||false,
     createdAt: r.created_at||null,
+    ..._leadStructuredFromRow(r),
   };
 }
 
@@ -1010,8 +1055,28 @@ async function dbSaveLead(lead, opts={}) {
     updated_at: new Date().toISOString(),
   };
   if(!opts.withNextStep) delete row.next_step;
-  try { _recordLeadTextChanges(lead, !!opts.withNextStep); } catch(e) {} // AG-094/097: remember the day notes / Next Step were written
-  const { error } = await db.from('leads').upsert(row);
+  let changed = {notes:false, nextStep:false};
+  try { changed = _recordLeadTextChanges(lead, !!opts.withNextStep) || changed; } catch(e) {} // AG-094/097: remember the day notes / Next Step were written
+  // Structured fields: only sent when the columns exist AND this lead object carries them
+  // (a stale copy without them must never blank a saved value).
+  const sentCols = [];
+  if(leadColsReady()){
+    const put = (col, v) => { row[col] = v; sentCols.push(col); };
+    const nowISO = new Date().toISOString();
+    if(lead.followUpDate !== undefined) put('follow_up_date', _normISODate(lead.followUpDate) || null);
+    if(lead.leaseEnd !== undefined) put('lease_end', _normISODate(lead.leaseEnd) || null);
+    if(lead.referrer !== undefined) put('referrer', String(lead.referrer||'').trim() || null);
+    if(lead.contractDeadlines !== undefined){ const d = _normDeadlines(lead.contractDeadlines); put('contract_deadlines', d.length ? d : null); }
+    if(changed.notes) put('notes_updated_at', nowISO);
+    if(changed.nextStep) put('next_step_updated_at', nowISO);
+  }
+  let { error } = await db.from('leads').upsert(row);
+  if(error && sentCols.length && _isMissingColumnError(error)){
+    // the columns turned out not to exist: remember that, drop them, save the old way
+    window._LEAD_COLS_OK = false;
+    sentCols.forEach(c => { delete row[c]; });
+    ({ error } = await db.from('leads').upsert(row));
+  }
   if (error) console.error('Save error:', error.message);
 }
 
@@ -1230,6 +1295,18 @@ function _taskKind(t, lead, getDates){
   if(/^(appointment|showing)$/i.test(type)) return {kind:'meeting', label:type};
   return {kind:'task', label: t.label || type || 'Task'};
 }
+// Dates the agent typed into the lead's own fields: [{kind:'lease'|'contract', label, date}]
+function leadFieldDates(lead){
+  const out = [];
+  if(!lead) return out;
+  const le = _normISODate(lead.leaseEnd);
+  if(le) out.push({kind:'lease', label:'Lease Ends', date: le});
+  _normDeadlines(lead.contractDeadlines).forEach(d => {
+    const label = d.label || agKindLabel('contract', d.type) || 'Deadline';
+    out.push({kind:'contract', label, date: d.date});
+  });
+  return out;
+}
 function buildCalendarItems(leads, transactions) {
   const items = [];
   (leads||[]).forEach(lead => {
@@ -1276,11 +1353,27 @@ function buildCalendarItems(leads, transactions) {
   // Next Step ("Inspection contingency removal due Nov 4, 2026") or a lease end
   // in their notes ("lease ends Nov 29"). Surface those as text-derived deadlines.
   const txLeadIds = new Set((transactions||[]).map(tx => tx.lead_id).filter(Boolean));
+  // Structured lead fields (lease end, contract deadlines): same kinds and labels as everywhere else.
+  // They win over the same date found in notes, and are skipped if a task/transaction already lists that date + kind.
+  const _fieldItems = [];
+  const _fieldKeys = new Set();
+  (leads||[]).forEach(lead => {
+    if(lead.isDemo || lead.stage === 'Closed') return;
+    leadFieldDates(lead).forEach((f, i) => {
+      if(isLeadDateDismissed(lead.id, f.date, lead)) return;
+      _fieldKeys.add(lead.id+'|'+f.date+'|'+f.kind);
+      _fieldItems.push({
+        kind: f.kind, kindLabel: f.label, id: 'fld_'+lead.id+'_'+f.kind+'_'+i, date: f.date, time: null,
+        source: 'deadline', fromText: 'field', isLease: f.kind==='lease', status: 'confirmed',
+        type: f.label, label: f.label, notes: f.kind==='lease' ? 'Lease ends' : f.label, lead, leadId: lead.id, raw: f,
+      });
+    });
+  });
   (leads||[]).forEach(lead => {
     if(lead.isDemo || txLeadIds.has(lead.id) || lead.stage === 'Closed') return;
     // AG-047: don't double-list a Next Step date that already has a scheduled task.
     const _taskDates = new Set((lead.scheduledTasks||[]).filter(t => t.status!=='dismissed' && t.status!=='done').map(t => t.dueDate));
-    _textDeadlinesForLead(lead).forEach(it => { if(!_taskDates.has(it.date)) items.push(it); });
+    _textDeadlinesForLead(lead).forEach(it => { if(!_taskDates.has(it.date) && !_fieldKeys.has(lead.id+'|'+it.date+'|'+it.kind)) items.push(it); });
   });
   (transactions||[]).forEach(tx => {
     const lead = (leads||[]).find(l => l.id === tx.lead_id);
@@ -1312,6 +1405,10 @@ function buildCalendarItems(leads, transactions) {
         raw: tx,
       });
     });
+  });
+  _fieldItems.forEach(fi => {
+    if(items.some(x => x.leadId===fi.leadId && String(x.date).slice(0,10)===fi.date && x.kind===fi.kind && x.status!=='dismissed' && x.status!=='done')) return;
+    items.push(fi);
   });
   return items;
 }
@@ -1894,11 +1991,20 @@ function rememberLeadTextWritten(leadId, field, text, iso){
 function leadTextAnchorISO(lead, field){
   if(!lead) return null;
   const text = lead[field];
+  // 1) the saved timestamp column (notes_updated_at / next_step_updated_at), when set
+  let colISO = null;
+  const colVal = field==='notes' ? lead.notesUpdatedAt : (field==='nextStep' ? lead.nextStepUpdatedAt : null);
+  if(colVal){ const d = new Date(colVal); if(!isNaN(d)) colISO = localTodayStr(d); }
+  // 2) this browser's record for exactly this text (also covers the edit just made, before a reload)
+  let recISO = null;
   try {
     const st = JSON.parse(localStorage.getItem(_TXT_ANCHOR_KEY)||'{}')||{};
     const rec = st[lead.id+'|'+field];
-    if(rec && rec.h === _txtHash(text) && /^\d{4}-\d{2}-\d{2}$/.test(rec.d)) return rec.d;
+    if(rec && rec.h === _txtHash(text) && /^\d{4}-\d{2}-\d{2}$/.test(rec.d)) recISO = rec.d;
   } catch(e) {}
+  if(colISO && recISO) return colISO > recISO ? colISO : recISO;
+  if(colISO || recISO) return colISO || recISO;
+  // 3) fall back as before: the day the lead was created
   if(lead.createdAt){ const d = new Date(lead.createdAt); if(!isNaN(d)) return localTodayStr(d); }
   return null;
 }
@@ -1906,14 +2012,19 @@ function leadTextAnchorISO(lead, field){
 const _LOADED_LEAD_TEXT = {};
 function _trackLoadedLeadText(lead){ if(lead && lead.id) _LOADED_LEAD_TEXT[lead.id] = {notes: lead.notes||'', nextStep: lead.nextStep||''}; }
 function _recordLeadTextChanges(lead, withNextStep){
-  if(!lead || !lead.id) return;
+  const changed = {notes:false, nextStep:false};
+  if(!lead || !lead.id) return changed;
   const prev = _LOADED_LEAD_TEXT[lead.id];
   const fields = withNextStep ? ['notes','nextStep'] : ['notes'];
   fields.forEach(f => {
     const now = lead[f]||'';
-    if(!prev || (prev[f]||'') !== now) rememberLeadTextWritten(lead.id, f, now);
+    if(!prev || (prev[f]||'') !== now){
+      rememberLeadTextWritten(lead.id, f, now);
+      if(String(now).trim()) changed[f] = true; // → notes_updated_at / next_step_updated_at
+    }
   });
   _LOADED_LEAD_TEXT[lead.id] = {notes: lead.notes||'', nextStep: withNextStep ? (lead.nextStep||'') : ((prev && prev.nextStep) || lead.nextStep || '')};
+  return changed;
 }
 
 // What kind of date a sentence describes (one classification for facts, Ask AI, Calendar).
@@ -2011,13 +2122,31 @@ const _TASK_CLOSED = ['done','dismissed','cancelled','completed'];
 function leadFollowUpInfo(lead, todayISO){
   if(!lead) return null;
   const t = todayISO || localTodayStr(new Date());
+  // the follow_up_date column wins when it is set
+  const col = _normISODate(lead.followUpDate);
+  if(col) return {dateISO: col, past: col < t, label: fmtDowDate(col), rel: agRelWords(col, t), fromColumn: true};
   const fu = (lead.scheduledTasks||[]).filter(x => x && x.dueDate && !_TASK_CLOSED.includes(String(x.status||'').toLowerCase())
-    && (x.sourceRef==='add-lead' || /^follow[- ]?up$/i.test(String(x.type||'')))).map(x => String(x.dueDate).slice(0,10)).sort();
-  if(lead.followUpDate) fu.push(String(lead.followUpDate).slice(0,10));
+    && (x.sourceRef==='add-lead' || x.sourceRef==='lead-field' || /^follow[- ]?up$/i.test(String(x.type||'')))).map(x => String(x.dueDate).slice(0,10)).sort();
   if(!fu.length) return null;
   const upcoming = fu.filter(d => d >= t).sort()[0];
   const iso = upcoming || fu.sort()[fu.length-1];
   return {dateISO: iso, past: iso < t, label: fmtDowDate(iso), rel: agRelWords(iso, t)};
+}
+
+// Set / clear a lead's follow-up date. Writes the field AND keeps the Follow-up task (what the
+// Calendar and Today read) on the same date, so the old task-based follow-ups keep working.
+function leadWithFollowUp(lead, iso){
+  const clean = _normISODate(iso);
+  const isFU = t => t && !_TASK_CLOSED.includes(String(t.status||'').toLowerCase()) && (t.sourceRef==='add-lead' || t.sourceRef==='lead-field');
+  let kept = false;
+  const tasks = (lead.scheduledTasks||[]).map(t => {
+    if(!isFU(t)) return t;
+    if(clean && !kept){ kept = true; return {...t, dueDate: clean}; }
+    return {...t, status:'dismissed', label:'Follow up (cleared)'}; // hidden from the Calendar/Today, kept for history
+  });
+  if(clean && !kept) tasks.push({id:_newTaskId(), dueDate:clean, dueTime:null, type:'Follow-up', label:'Follow up', draftText:'', channel:null,
+    status:'confirmed', source:'manual', sourceRef:'lead-field', createdAt:new Date().toISOString()});
+  return {...lead, followUpDate: clean, scheduledTasks: tasks};
 }
 
 // AG-089 + AG-097: is this lead due today or OVERDUE? Returns {kind:'today'|'overdue', days, dateISO, text} or null.
@@ -2158,7 +2287,14 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   if(due && due.kind==='overdue') L.push('- OVERDUE: '+due.text);
   // lease / contract / meetings / other dates from notes
   const groups = {lease:[], contract:[], meeting:[], 'past-event':[], other:[]};
+  // dates the agent typed into the lead's own fields (Lease end, Contract deadlines) come first and win over notes
+  const _fieldKeys = new Set();
+  leadFieldDates(lead).forEach(f => {
+    allowed.add(f.date); _fieldKeys.add(f.kind+'|'+f.date);
+    groups[f.kind].push(f.label+': '+agDateWithRel(f.date, tISO)+(f.date < tISO ? ' — PAST' : '')+' (entered on the lead)');
+  });
   dates.filter(r => r.field==='notes' || (r.field==='nextStep' && r.kind!=='next-step')).forEach(r => {
+    if(r.dateISO && _fieldKeys.has(r.kind+'|'+r.dateISO)) return; // same date already listed from the field
     const g = groups[r.kind] ? r.kind : 'other';
     if(r.ambiguous){ groups[g].push(r.label+': '+agAmbiguousFactLine(r.phrase, r.choices)+' — "'+r.sentence.slice(0,80)+'"'); return; }
     if(!r.dateISO){ groups.other.push('"'+r.phrase+'" ('+r.sentence.slice(0,60)+') — written on an earlier day, actual date unknown: do not state a date'); return; }
@@ -2216,7 +2352,7 @@ function buildBookDigest(leads, transactions, commsMap, todayISO){
   try { cal = buildCalendarItems(book, transactions||[]); } catch(e) {}
   cal.forEach(it => {
     if(!it.lead || (it.source==='task' && it.status==='pending')) return;
-    add(it.lead, String(it.date).slice(0,10), it.kindLabel || it.label, it.kind || it.source, it.source==='appointment' ? 'meeting on the calendar' : (it.fromText ? 'from '+(it.fromText==='notes'?'notes':'Next Step') : (it.source==='deadline' ? 'transaction' : 'scheduled task')));
+    add(it.lead, String(it.date).slice(0,10), it.kindLabel || it.label, it.kind || it.source, it.source==='appointment' ? 'meeting on the calendar' : (it.fromText ? 'from '+(it.fromText==='field' ? 'the lead record' : (it.fromText==='notes'?'notes':'Next Step')) : (it.source==='deadline' ? 'transaction' : 'scheduled task')));
   });
   const unconfirmed = [];
   book.forEach(l => {
@@ -2386,12 +2522,14 @@ function factFixNote(issues){
 function leadReferralInfo(lead){
   if(!lead) return {isReferral:false, referrer:null, relation:null};
   const notes = String(lead.notes||'');
-  const isReferral = String(lead.source||'').toLowerCase()==='referral' || /\brefer(red|ral)\b/i.test(notes);
+  const fieldReferrer = String(lead.referrer||'').trim(); // the structured Referrer field
+  const isReferral = !!fieldReferrer || String(lead.source||'').toLowerCase()==='referral' || /\brefer(red|ral)\b/i.test(notes);
   if(!isReferral) return {isReferral:false, referrer:null, relation:null};
   let referrer = null;
   const m = notes.match(/\b(?:[Rr]eferred by|[Rr]eferral from|[Rr]eferred from|[Rr]eferrer:?|REFERRED BY)\s+([A-Z][a-zA-Z'’.-]+(?:\s+(?:&|and)\s+[A-Z][a-zA-Z'’.-]+)?(?:\s+[A-Z][a-zA-Z'’.-]+){0,2})/);
   const STOP = /^(A|An|The|My|Our|Her|His|Their|Past|Previous|Former|Old|Client|Clients|Friend|Neighbor|Coworker|Family|Zillow|Realtor|Redfin|Google|Facebook|Instagram|Website)$/;
-  if(m && !STOP.test(m[1].split(/\s+/)[0])) referrer = m[1].trim();
+  if(m && !STOP.test(m[1].split(/\s+/)[0])) referrer = m[1].split(/\.\s+/)[0].replace(/\.$/,'').trim(); // stop at the end of the sentence
+  if(fieldReferrer) referrer = fieldReferrer; // the field wins over a name found in the notes
   let relation = null;
   const r = notes.match(/\breferred by (?:a |an |my |our )?((?:past|former|previous|current|old) clients?|(?:a )?(?:friend|neighbou?r|coworker|co-worker|family member|relative|colleague|lender|agent)s?)\b/i);
   if(r) relation = r[1].toLowerCase();
@@ -2951,6 +3089,7 @@ function _triageHash(lead, comms, transactions) {
     // AG-089/090/097/098: re-decide when a date resolves differently, a lead becomes due/overdue, or a follow-up date changes
     (() => { try { const t=new Date(); const du=leadDueInfo(lead, t); const fu=leadFollowUpInfo(lead, localTodayStr(t)); return 'v2|'+resolveLeadDates(lead, t).map(r=>(r.dateISO||'?')+(r.past?'p':'')).join(',') + (du ? '|'+du.kind+du.dateISO : '') + (fu ? '|fu'+fu.dateISO : ''); } catch(e) { return ''; } })(),
     lead.source||'',
+    'f|'+(lead.followUpDate||'')+'|'+(lead.leaseEnd||'')+'|'+(lead.referrer||'')+'|'+_normDeadlines(lead.contractDeadlines).map(d=>d.label+d.date).join(','),
   ];
   // Lightweight string hash (FNV-1a). Not crypto — just stable + compact.
   let h = 2166136261;
@@ -5207,9 +5346,13 @@ function PipeTracker({leads,onFilter}){
 
 // AG-047 helper (pure): Add Lead form → lead fields + follow-up scheduled task.
 function _addLeadFollowUp(f){
-  const {followUpDate, ...fields} = f;
+  const {followUpDate, leaseEnd, referrer, ...fields} = f;
   const scheduledTasks = [];
+  // structured fields (saved to their own columns once the migration is applied; ignored by the save before that)
+  if(_normISODate(leaseEnd)) fields.leaseEnd = _normISODate(leaseEnd);
+  if(String(referrer||'').trim()) fields.referrer = String(referrer).trim();
   if(followUpDate && /^\d{4}-\d{2}-\d{2}$/.test(followUpDate)){
+    fields.followUpDate = followUpDate;
     const when = new Date(followUpDate+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
     scheduledTasks.push({id:_newTaskId(), dueDate:followUpDate, dueTime:null, type:'Follow-up', label:'Follow up',
       draftText:'', channel:null, status:'confirmed', source:'manual', sourceRef:'add-lead', createdAt:new Date().toISOString()});
@@ -5218,7 +5361,7 @@ function _addLeadFollowUp(f){
   return {fields, scheduledTasks};
 }
 function AddModal({onClose,onAdd}){
-  const [f,setF]=useState({name:'',phone:'',email:'',source:'',type:'Buyer',stage:'New',notes:'',nextStep:'',followUpDate:''}); // AG-092: Source starts empty every time the form opens (was always 'Referral')
+  const [f,setF]=useState({name:'',phone:'',email:'',source:'',type:'Buyer',stage:'New',notes:'',nextStep:'',followUpDate:'',leaseEnd:'',referrer:''}); // AG-092: Source starts empty every time the form opens (was always 'Referral')
   const [tags,setTags]=useState([]);
   const set=(k,v)=>{if(k==='type')setF(x=>({...x,type:v,stage:STAGE_MAP[v][0]}));else setF(x=>({...x,[k]:v}));};
   const sub=()=>{
@@ -5258,6 +5401,11 @@ function AddModal({onClose,onAdd}){
         React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'Source'),React.createElement('select',{className:'fse',value:f.source,onChange:e=>set('source',e.target.value)},React.createElement('option',{key:'',value:''},'Select source…'),...['Lead Magnet','Social','Lead Gen','Open House','SOI','Referral','Website','Other'].map(s=>React.createElement('option',{key:s},s)))),
         React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'Next Step'),React.createElement('input',{className:'fi',placeholder:'e.g. Call tomorrow',value:f.nextStep,onChange:e=>set('nextStep',e.target.value)})),
         React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'Follow-up date'),React.createElement('input',{className:'fi',type:'date',value:f.followUpDate,onChange:e=>set('followUpDate',e.target.value)})),
+        // Lease end + Referrer: shown only once the database has the new columns (otherwise they could not be saved)
+        leadColsReady() && React.createElement('div',{className:'fr'},
+          React.createElement('div',{className:'fg'},React.createElement('label',{className:'fl'},'Lease end'),React.createElement('input',{className:'fi',type:'date','data-testid':'add-lease-end',value:f.leaseEnd,onChange:e=>set('leaseEnd',e.target.value)})),
+          React.createElement('div',{className:'fg'},React.createElement('label',{className:'fl'},'Referrer'),React.createElement('input',{className:'fi','data-testid':'add-referrer',placeholder:'Who referred them (optional)',value:f.referrer,onChange:e=>set('referrer',e.target.value)}))
+        ),
         React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'Notes'),React.createElement('textarea',{className:'fi',placeholder:'Budget, timeline, motivation...',value:f.notes,onChange:e=>set('notes',e.target.value),rows:3})),
         React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'Tags'),React.createElement(TagInput,{tags,onChange:setTags}))
       ),
@@ -8921,10 +9069,37 @@ function ProtocolCard({lead, onUpd}) {
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Small contract-deadlines editor for the lead page: rows of label + date (saved to leads.contract_deadlines).
+// These show on the Calendar with the same kind/label as every other contract deadline.
+const _DEADLINE_LABELS = ['Inspection Deadline','Appraisal Deadline','Loan Deadline','Deposit Due','Contingency Deadline','Closing'];
+function LeadDeadlinesEditor({lead,onUpd}){
+  const rows = _normDeadlines(lead.contractDeadlines);
+  const [label,setLabel]=useState('');const [date,setDate]=useState('');
+  const save = (next) => onUpd({...lead, contractDeadlines: next});
+  const add = () => { const iso=_normISODate(date); if(!iso) return; save([...rows,{label:(label||'').trim()||'Deadline', type:'', date:iso}]); setLabel(''); setDate(''); };
+  const inp = {fontSize:12.5,padding:'5px 8px',border:'1px solid #e8e6e2',borderRadius:6,fontFamily:'inherit'};
+  return React.createElement('div',{'data-testid':'contract-deadlines',style:{background:'white',border:'1px solid #e8e6e2',borderRadius:10,padding:'12px 16px',marginBottom:16}},
+    React.createElement('div',{style:{fontSize:10,fontWeight:600,letterSpacing:'0.8px',textTransform:'uppercase',color:'#6b6760',marginBottom:8}},'Contract deadlines'),
+    rows.length===0 && React.createElement('div',{style:{fontSize:12.5,color:'#a09d98',marginBottom:8}},'None yet. Add an inspection, appraisal, loan or closing date.'),
+    ...rows.map((d,i)=>React.createElement('div',{key:i,style:{display:'flex',gap:8,alignItems:'center',marginBottom:6}},
+      React.createElement('input',{style:{...inp,flex:1},defaultValue:d.label||agKindLabel('contract', d.type),list:'ag-deadline-labels',onBlur:e=>{const v=e.target.value.trim(); if(v!==(d.label||agKindLabel('contract', d.type))) save(rows.map((x,j)=>j===i?{...x,label:v||'Deadline'}:x));}}),
+      React.createElement('input',{type:'date',style:inp,defaultValue:d.date,onBlur:e=>{const v=_normISODate(e.target.value); if(v&&v!==d.date) save(rows.map((x,j)=>j===i?{...x,date:v}:x));}}),
+      React.createElement('button',{title:'Remove',onClick:()=>save(rows.filter((_,j)=>j!==i)),style:{background:'none',border:'none',cursor:'pointer',color:'#6b6760',fontSize:14}},'✕')
+    )),
+    React.createElement('datalist',{id:'ag-deadline-labels'},..._DEADLINE_LABELS.map(l=>React.createElement('option',{key:l,value:l}))),
+    React.createElement('div',{style:{display:'flex',gap:8,alignItems:'center'}},
+      React.createElement('input',{style:{...inp,flex:1},placeholder:'Label (e.g. Inspection Deadline)',list:'ag-deadline-labels',value:label,onChange:e=>setLabel(e.target.value)}),
+      React.createElement('input',{type:'date',style:inp,value:date,onChange:e=>setDate(e.target.value)}),
+      React.createElement('button',{onClick:add,disabled:!_normISODate(date),style:{...inp,background:'#1a6b4a',color:'white',border:'none',cursor:_normISODate(date)?'pointer':'not-allowed',opacity:_normISODate(date)?1:0.5}},'+ Add')
+    )
+  );
+}
+
 function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAskAI}){
   const [eStg,setEStg]=useState(false);const [eTyp,setETyp]=useState(false);const [eDt,setEDt]=useState(false);const [eNt,setENt]=useState(false);const [eNS,setENS]=useState(false);
   // eP/eE: inline edit state for phone/email when missing — clicking "+ Add phone/email" opens these
   const [eP,setEP]=useState(false);const [eE,setEE]=useState(false);
+  const [eFU,setEFU]=useState(false);const [eLE,setELE]=useState(false);const [eRF,setERF]=useState(false); // follow-up date / lease end / referrer inline edits
   const [ntv,setNtv]=useState(lead.notes);const [nsv,setNsv]=useState(lead.nextStep);
   const [genNS,setGenNS]=useState(false);
   const [completedSteps,setCompletedSteps]=useState(lead.completedSteps||[]);
@@ -9409,11 +9584,30 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
           eDt?React.createElement('input',{type:'date',className:'iinp',defaultValue:(lead.lastContact||'').slice(0,10),onBlur:e=>{onUpd({...lead,lastContact:e.target.value});setEDt(false);},autoFocus:true})
           :React.createElement('button',{className:'ed',onClick:()=>setEDt(true)},fmt(lead.lastContact),' ✎')
         ),
-        // AG-098: follow-up date (from Add Lead / a Follow-up task) on the lead page
-        (()=>{ const fu=leadFollowUpInfo(lead); return React.createElement('div',{className:'hf','data-testid':'lead-followup'},React.createElement('span',{className:'hfl'},'Follow-up'),
-          React.createElement('span',{style:{fontSize:13,color:fu&&fu.past?'#dc2626':'#1a1916'}},fu ? fu.label+(fu.label.match(/\d{4}$/)?'':', '+fu.dateISO.slice(0,4))+' ('+fu.rel+')' : '—')); })()
+        // AG-098: follow-up date on the lead page — from the follow_up_date field when set, else the Follow-up task. Click to edit.
+        (()=>{ const fu=leadFollowUpInfo(lead);
+          const shown = fu ? fu.label+(fu.label.match(/\d{4}$/)?'':', '+fu.dateISO.slice(0,4))+' ('+fu.rel+')' : '—';
+          return React.createElement('div',{className:'hf','data-testid':'lead-followup'},React.createElement('span',{className:'hfl'},'Follow-up'),
+            eFU
+              ? React.createElement('span',{style:{display:'inline-flex',gap:6,alignItems:'center'}},
+                  React.createElement('input',{type:'date',className:'iinp','data-testid':'edit-followup',defaultValue:fu?fu.dateISO:'',autoFocus:true,
+                    onBlur:e=>{ const v=e.target.value; setEFU(false); if(v!==(fu?fu.dateISO:'')) onUpd(leadWithFollowUp(lead,v)); }}),
+                  fu && React.createElement('button',{className:'ed',title:'Clear follow-up date',onMouseDown:e=>{e.preventDefault(); setEFU(false); onUpd(leadWithFollowUp(lead,''));}},'✕'))
+              : React.createElement('button',{className:'ed',style:{color:fu&&fu.past?'#dc2626':undefined},onClick:()=>setEFU(true)},shown,' ✎')); })(),
+        // Lease end + Referrer: editable once the database has the new columns
+        leadColsReady() && (()=>{ const le=_normISODate(lead.leaseEnd); return React.createElement('div',{className:'hf','data-testid':'lead-lease-end'},React.createElement('span',{className:'hfl'},'Lease end'),
+          eLE
+            ? React.createElement('input',{type:'date',className:'iinp','data-testid':'edit-lease-end',defaultValue:le,autoFocus:true,onBlur:e=>{ const v=e.target.value; setELE(false); if(v!==le) onUpd({...lead,leaseEnd:v}); }})
+            : React.createElement('button',{className:'ed',onClick:()=>setELE(true)},le ? fmtDowDate(le)+' ('+agRelWords(le, localTodayStr(new Date()))+')' : '—',' ✎')); })(),
+        leadColsReady() && React.createElement('div',{className:'hf','data-testid':'lead-referrer'},React.createElement('span',{className:'hfl'},'Referrer'),
+          eRF
+            ? React.createElement('input',{type:'text',className:'iinp','data-testid':'edit-referrer',defaultValue:lead.referrer||'',placeholder:'Who referred them',autoFocus:true,
+                onBlur:e=>{ const v=e.target.value.trim(); setERF(false); if(v!==String(lead.referrer||'')) onUpd({...lead,referrer:v}); },
+                onKeyDown:e=>{ if(e.key==='Enter') e.target.blur(); if(e.key==='Escape'){ setERF(false); } }})
+            : React.createElement('button',{className:'ed',onClick:()=>setERF(true)},lead.referrer||'—',' ✎'))
       )
     ),
+    leadColsReady() && React.createElement(LeadDeadlinesEditor,{lead,onUpd}),
     // ── NEXT ACTION HERO CARD ─────────────────────────────────────────
     (function(){
       let effLead = lead;
@@ -9814,7 +10008,7 @@ function CalView({leads,transactions,onSel,onTaskAction,user,db:calDb,onOpenHous
     if(item.source === 'openhouse') return React.createElement('div',{key:item.id,className:cls,title:'Open House — '+item.notes+(item.time?' · '+item.time:''),onClick:()=>onOpenHouses&&onOpenHouses()},label);
     const titleParts = [item.kindLabel && item.kindLabel!==item.label ? item.kindLabel+': '+item.label : item.label, '— '+item.lead.name];
     if(item.source==='task' && item.status==='pending') titleParts.push('(AI suggested — pending confirmation)');
-    if(item.source==='deadline') titleParts.push(item.fromText ? '(from lead '+(item.fromText==='notes'?'notes':'next step')+')' : '(transaction deadline)');
+    if(item.source==='deadline') titleParts.push(item.fromText ? '(from lead '+(item.fromText==='field' ? 'record' : (item.fromText==='notes'?'notes':'next step'))+')' : '(transaction deadline)');
     return React.createElement('div',{
       key:item.id,
       className:cls,
@@ -11812,6 +12006,7 @@ function AIAssistantView({leads, transactions, communications, onGoToLead, dataR
         // AG-093–104: dates in notes / Next Step resolved in code (anchored to when they were written)
         (()=>{ try { const r = resolvedLeadDateLines(l, todayDate); const fu = leadFollowUpInfo(l, today); const du = leadDueInfo(l, todayDate);
           return [r.length ? 'Dates in notes/Next Step (computed — copy exactly): '+r.join('; ') : null, fu ? 'Follow-up date: '+agDateWithRel(fu.dateISO, today) : null, du ? (du.kind==='overdue' ? 'OVERDUE: ' : 'DUE TODAY: ')+du.text : null].filter(Boolean).join('\n    ') || null; } catch(e){ return null; } })(),
+        (()=>{ try { const fd = leadFieldDates(l); const bits = []; if(l.referrer) bits.push('Referrer: '+l.referrer); fd.forEach(f => bits.push(f.label+': '+agDateWithRel(f.date, today)+' (entered on the lead)')); return bits.length ? 'Lead record fields: '+bits.join('; ') : null; } catch(e){ return null; } })(),
         focusLead ? buildLeadFacts(l, transactions, commsMap[l.id]||[], todayDate).text : null,
         (l.completedSteps||[]).length>0?'Completed steps: '+(l.completedSteps||[]).join(', '):null,
       ].filter(Boolean).join('\n    ');
