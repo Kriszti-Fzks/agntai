@@ -588,6 +588,10 @@ body:has(.mov) .dc-stack{display:none;}
 .dc-match-info{flex:1;font-size:12px;}
 .dc-match-when{font-weight:600;color:#1a1916;}
 .dc-match-action{color:#6b6760;font-size:11px;margin-top:1px;}
+.dc-confirm-q{font-size:12.5px;color:#1a1916;line-height:1.45;margin:0 0 8px;}
+.dc-choice{display:block;width:100%;text-align:left;padding:8px 10px;margin:4px 0 0;border:1px solid #e8e6e2;border-radius:8px;background:#fff;cursor:pointer;font:inherit;color:#1a1916;}
+.dc-choice:hover{border-color:#1a6b4a;}
+.dc-choice.is-on{border-color:#1a6b4a;background:#f1f8f4;font-weight:600;}
 .dc-acts{display:flex;gap:6px;justify-content:flex-end;margin-top:8px;}
 .dc-acts button{padding:6px 12px;border-radius:6px;font-size:12px;font-family:inherit;font-weight:500;cursor:pointer;border:1px solid;}
 .dc-yes{background:#1a6b4a;color:white;border-color:#1a6b4a;}
@@ -1403,6 +1407,9 @@ function _fmtTime(t) {
 //   "this Friday"  → the coming Friday of this week (today if today is Friday).
 //   "Friday"/"on Friday" → the next upcoming Friday (a week out if today is Friday).
 function _weekdayDate(today, targetDow, qualifier, sameDayIsToday) {
+  // "next" always means the Friday (etc.) of the following Mon–Sun week (AG-086).
+  // When this week's coming day is only 1–3 days away, do NOT use this date alone —
+  // call agNextWeekdayAmbiguity and ask the user to pick. 0 days (said on that day) is not ambiguous.
   const todayDow = today.getDay();
   const d = new Date(today);
   const q = (qualifier||'').toLowerCase();
@@ -1472,19 +1479,27 @@ function extractDatesFromText(text, opts={}) {
     // Checked BEFORE plain day-of-week so we capture the time band too.
     m = lower.match(/\b(?:(this|next)\s+)?(sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\s+(morning|afternoon|evening|night)\b/);
     if(m) {
-      const d = _weekdayDate(today, _DAYS[m[2]], m[1], !!opts.sameDayIsToday);
-      m = [m[0], m[2], m[3]];
-      const bandTime = m[2] === 'morning' ? {hh:9, mm:0}
-                    : m[2] === 'afternoon' ? {hh:14, mm:0}
-                    : m[2] === 'evening' ? {hh:18, mm:0}
+      const bandTime = m[3] === 'morning' ? {hh:9, mm:0}
+                    : m[3] === 'afternoon' ? {hh:14, mm:0}
+                    : m[3] === 'evening' ? {hh:18, mm:0}
                     : {hh:19, mm:0};
-      _push(d, m[0], sentence, 'high', detectedTime || bandTime);
+      const time = detectedTime || bandTime;
+      if((m[1]||'').toLowerCase()==='next'){
+        const amb = agNextWeekdayAmbiguity(today, _DAYS[m[2]]);
+        if(amb.ambiguous){ _pushAmbiguous(m[0], sentence, time, amb); continue; }
+      }
+      const d = _weekdayDate(today, _DAYS[m[2]], m[1], !!opts.sameDayIsToday);
+      _push(d, m[0], sentence, 'high', time);
       continue;
     }
 
     // PATTERN 3: "next Monday", "this Friday", "Tuesday"
     m = lower.match(/\b(this|next|on)?\s*(sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/);
     if(m) {
+      if((m[1]||'').toLowerCase()==='next'){
+        const amb = agNextWeekdayAmbiguity(today, _DAYS[m[2]]);
+        if(amb.ambiguous){ _pushAmbiguous(m[0].trim(), sentence, detectedTime, amb); continue; }
+      }
       const d = _weekdayDate(today, _DAYS[m[2]], m[1], !!opts.sameDayIsToday);
       _push(d, m[0].trim(), sentence, 'high', detectedTime);
       continue;
@@ -1515,6 +1530,25 @@ function extractDatesFromText(text, opts={}) {
       _push(d, m[0], sentence, 'medium', detectedTime);
       continue;
     }
+  }
+
+  function _pushAmbiguous(phrase, sentence, time, amb) {
+    const key = 'amb|' + phrase.toLowerCase();
+    if(seen.has(key)) return;
+    seen.add(key);
+    results.push({
+      dateISO: null,
+      timeISO: time ? _fmtTime(time) : null,
+      phrase,
+      sentence: sentence.trim(),
+      action: _inferAction('', sentence),
+      confidence: 'high',
+      past: false,
+      pastTense: _PAST_MARKERS.test(sentence),
+      ambiguous: true,
+      choices: amb.choices,
+      confirmQuestion: amb.confirmQuestion,
+    });
   }
 
   function _push(date, phrase, sentence, confidence, time) {
@@ -1757,6 +1791,8 @@ function agWeekdayTable(todayISO){
   return order.map(dow => {
     const th = localTodayStr(_weekdayDate(t, dow, 'this'));
     const nx = localTodayStr(_weekdayDate(t, dow, 'next'));
+    const amb = agNextWeekdayAmbiguity(t, dow);
+    if(amb.ambiguous) return 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th)+'; next '+_WEEKDAYS_LONG[dow]+' = AMBIGUOUS ('+agAmbiguousFactLine('next '+_WEEKDAYS_LONG[dow], amb.choices)+') — ask: '+amb.confirmQuestion;
     return 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th)+'; next '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(nx);
   });
 }
@@ -1767,6 +1803,71 @@ function agWeekRanges(todayISO){
   const thisMon = agAddDays(t, -((dow+6)%7));
   return {thisStart: thisMon, thisEnd: agAddDays(thisMon, 6), nextStart: agAddDays(thisMon, 7), nextEnd: agAddDays(thisMon, 13)};
 }
+// "Friday, Dec 11 (next week)" / "tomorrow, Friday, Dec 4" / "Friday, Dec 4".
+// "tomorrow" is used only when the date really is tomorrow.
+function agConfirmDateLabel(iso, todayISO, opts){
+  const tISO = todayISO || localTodayStr(new Date());
+  const s = String(iso||'').slice(0,10);
+  const [y,m,d] = s.split('-').map(Number);
+  if(!y||!m||!d) return s;
+  const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m-1];
+  const thisYear = Number(String(tISO).slice(0,4));
+  let label = agWeekdayLong(s)+', '+mon+' '+d+(y !== thisYear ? ', '+y : '');
+  if(opts && opts.nextWeek) return label+' (next week)';
+  if(daysBetweenLocal(tISO, s)===1) return 'tomorrow, '+label;
+  return label;
+}
+// When "next [Day]" is said and this week's coming [Day] is only 1–3 days away, the
+// phrase is ambiguous: don't pick a date. 0 days (said on that day) is not ambiguous;
+// 4+ days away, or the day already passed this week, keeps the AG-086 rule
+// (the [Day] of the following Mon–Sun week). Weeks run Mon–Sun.
+function agNextWeekdayAmbiguity(today, targetDow){
+  // Duck-type Date (vm tests may pass a Date from another realm, so instanceof can fail).
+  const src = (today && typeof today.getFullYear === 'function')
+    ? today
+    : (typeof today === 'string' && /^\d{4}-\d{2}-\d{2}/.test(today) ? agISOToDate(today) : new Date(today));
+  const t = new Date(src.getFullYear(), src.getMonth(), src.getDate());
+  const todayDow = t.getDay();
+  const todayMon = todayDow === 0 ? 7 : todayDow;
+  const targetMon = targetDow === 0 ? 7 : targetDow;
+  const daysUntilThis = targetMon - todayMon; // 0 = today; 1–6 = later this week; <0 = already passed
+  const thisDate = new Date(t); thisDate.setDate(thisDate.getDate() + daysUntilThis);
+  const nextDate = _weekdayDate(t, targetDow, 'next');
+  const thisISO = localTodayStr(thisDate);
+  const nextISO = localTodayStr(nextDate);
+  const tISO = localTodayStr(t);
+  const ambiguous = daysUntilThis >= 1 && daysUntilThis <= 3;
+  const choices = [
+    {dateISO: nextISO, role:'next-week', label: agConfirmDateLabel(nextISO, tISO, {nextWeek:true})},
+    {dateISO: thisISO, role:'this-week', label: agConfirmDateLabel(thisISO, tISO)},
+  ];
+  const confirmQuestion = ambiguous
+    ? 'Got it, just to confirm, do you mean '+choices[0].label+' or '+choices[1].label+'?'
+    : null;
+  return {ambiguous, thisISO, nextISO, daysUntilThis, choices, confirmQuestion, todayISO: tISO};
+}
+function agAmbiguousFactLine(phrase, choices){
+  const a = (choices||[]).map(c => fmtDowDate(c.dateISO || c));
+  return 'ambiguous: '+a.join(' or ')+', confirm with the client'+(phrase ? ' ("'+phrase+'")' : '');
+}
+// If the user's Ask AI question contains an ambiguous "next [Day]", return the
+// confirmation question (exact dates, built in code). Otherwise null — let the AI answer.
+function agAskAiNextDayReply(text, todayDate){
+  const today = todayDate ? new Date(todayDate) : new Date();
+  today.setHours(0,0,0,0);
+  const re = /\bnext\s+(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat)\b/gi;
+  const seen = new Set();
+  const questions = [];
+  let m;
+  while((m = re.exec(String(text||'')))){
+    const dow = _DAYS[m[1].toLowerCase()];
+    if(dow==null || seen.has(dow)) continue;
+    const amb = agNextWeekdayAmbiguity(today, dow);
+    if(amb.ambiguous){ seen.add(dow); questions.push(amb.confirmQuestion); }
+  }
+  return questions.length ? questions.join('\n\n') : null;
+}
+
 function agDatesBlock(todayISO){
   const t = todayISO || localTodayStr(new Date());
   const w = agWeekRanges(t);
@@ -1867,9 +1968,14 @@ function resolveLeadDates(lead, todayDate){
     // "today" in a Next Step = the day it was written
     if(field==='nextStep' && /\btoday\b/i.test(text) && !found.length) found.push({dateISO: anchorISO||tISO, phrase:'today', sentence:text.trim(), action:null});
     found.forEach(r => {
+      const kind = agDateKind(r.sentence, field);
+      if(r.ambiguous){
+        out.push({field, src, phrase:r.phrase, sentence:r.sentence, dateISO: null, relative: true, anchorISO, past: false, kind,
+          label: agKindLabel(kind, r.sentence), action: r.action||null, ambiguous: true, choices: r.choices, confirmQuestion: r.confirmQuestion});
+        return;
+      }
       const relative = !_ABS_DATE_RE.test(r.phrase);
       const iso = (relative && !anchorISO) ? null : r.dateISO;
-      const kind = agDateKind(r.sentence, field);
       out.push({field, src, phrase:r.phrase, sentence:r.sentence, dateISO: iso, relative, anchorISO: relative ? anchorISO : null,
         past: iso ? iso < tISO : false, kind, label: agKindLabel(kind, r.sentence), action: r.action||null});
     });
@@ -1881,8 +1987,9 @@ function resolvedLeadDateLines(lead, todayDate){
   const today = todayDate ? new Date(todayDate) : new Date(); today.setHours(0,0,0,0);
   const tISO = localTodayStr(today);
   return resolveLeadDates(lead, today).map(r => {
-    if(!r.dateISO) return `"${r.phrase}" in ${r.src} = date unknown (written on an earlier day; do not state a date)`;
     const written = r.relative && r.anchorISO && r.anchorISO !== tISO ? ' [written '+fmtDowDate(r.anchorISO)+']' : '';
+    if(r.ambiguous) return `"${r.phrase}" in ${r.src}${written} = ${agAmbiguousFactLine(r.phrase, r.choices)}`;
+    if(!r.dateISO) return `"${r.phrase}" in ${r.src} = date unknown (written on an earlier day; do not state a date)`;
     return `"${r.phrase}" in ${r.src}${written} = ${fmtDowDate(r.dateISO, {year:true})} (${r.past ? (r.kind==='past-event' ? agRelWords(r.dateISO, tISO)+', already happened' : 'PAST, '+agRelWords(r.dateISO, tISO)) : relativeDayLabel(r.dateISO, tISO)})`;
   });
 }
@@ -1895,7 +2002,8 @@ function resolvedDatesBlock(lead, todayDate){
 const AI_DATE_WORDING_RULES = `DATE WORDING RULES (AG-090/093):
 - Relative words in notes ("Friday", "next Tuesday", "this weekend") were written on an earlier day. Never copy them as-is. Use the RESOLVED date given (e.g. "Tue, Nov 17") or a relative word that is correct for TODAY.
 - Copy every date AND weekday exactly as the data gives it. Never work out a weekday or a year yourself. A date marked PAST stays in the past. A date marked "unknown" is not stated.
-- "this <weekday>" = the coming one within the next 6 days; "next <weekday>" = 7–13 days out. A date 4 days away is "this Tuesday", never "next Tuesday". When in doubt, write the weekday with the date ("Tuesday, Nov 17").
+- "this <weekday>" = the coming one within the next 6 days; "next <weekday>" = 7–13 days out, EXCEPT when FACTS marks "next <weekday>" as ambiguous (this week's coming day is only 1–3 days away). Then do not pick either date — ask the client to confirm, using the exact wording in FACTS.
+- A date 4 days away is "this Tuesday", never "next Tuesday". When in doubt, write the weekday with the date ("Tuesday, Nov 17").
 - If a Next Step or task is marked TODAY, say it is today (e.g. "call today to schedule the listing consult"), not a future week. If it is marked OVERDUE, say it was due on that date.`;
 
 // Follow-up date (Add Lead "Follow-up date" is saved as a Follow-up scheduled task — AG-047).
@@ -2040,7 +2148,8 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
     const nsd = dates.filter(r => r.field==='nextStep');
     const d0 = nsd.find(r => r.dateISO) || nsd[0];
     let when = 'no date';
-    if(d0 && d0.dateISO){ allowed.add(d0.dateISO); const od = agOverdueLabel(d0.dateISO, tISO); when = 'due '+agDateWithRel(d0.dateISO, tISO)+(od && od!=='Due today' ? ' — OVERDUE ('+od.toLowerCase()+')' : (od==='Due today' ? ' — DUE TODAY' : '')); }
+    if(d0 && d0.ambiguous) when = agAmbiguousFactLine(d0.phrase, d0.choices)+' — do not pick one date';
+    else if(d0 && d0.dateISO){ allowed.add(d0.dateISO); const od = agOverdueLabel(d0.dateISO, tISO); when = 'due '+agDateWithRel(d0.dateISO, tISO)+(od && od!=='Due today' ? ' — OVERDUE ('+od.toLowerCase()+')' : (od==='Due today' ? ' — DUE TODAY' : '')); }
     else if(d0) when = 'date unknown ("'+d0.phrase+'" was written on an earlier day)';
     L.push('- Next step (agent set): "'+String(lead.nextStep).trim()+'" — '+when);
     basedOn.push('next step');
@@ -2051,6 +2160,7 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   const groups = {lease:[], contract:[], meeting:[], 'past-event':[], other:[]};
   dates.filter(r => r.field==='notes' || (r.field==='nextStep' && r.kind!=='next-step')).forEach(r => {
     const g = groups[r.kind] ? r.kind : 'other';
+    if(r.ambiguous){ groups[g].push(r.label+': '+agAmbiguousFactLine(r.phrase, r.choices)+' — "'+r.sentence.slice(0,80)+'"'); return; }
     if(!r.dateISO){ groups.other.push('"'+r.phrase+'" ('+r.sentence.slice(0,60)+') — written on an earlier day, actual date unknown: do not state a date'); return; }
     allowed.add(r.dateISO);
     if(g==='meeting') meetingDates.add(r.dateISO);
@@ -2085,7 +2195,8 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   try { const pl = leadPlaceNames(lead, txs); if(pl.length) L.push('- Places (copy exactly): '+pl.join(', ')); } catch(e) {}
   if(txs.length) basedOn.push('transaction');
   const text = 'FACTS (computed by the app from this lead\'s record — the ONLY dates, people and appointments you may mention):\n'+L.join('\n');
-  return {text, basedOn: Array.from(new Set(basedOn)), allowedDates: allowed, meetingDates, timelines: tl, referral: ref, contact, stage: lead.stage, advanced: leadIsAdvancedStage(lead), firstName: leadGreetingName(lead), leadId: lead.id, followUp: fu, due, todayISO: tISO};
+  const ambiguousDates = dates.filter(r => r.ambiguous).map(r => ({phrase: r.phrase, dateISOs: (r.choices||[]).map(c => c.dateISO || c), choices: r.choices, confirmQuestion: r.confirmQuestion}));
+  return {text, basedOn: Array.from(new Set(basedOn)), allowedDates: allowed, meetingDates, ambiguousDates, timelines: tl, referral: ref, contact, stage: lead.stage, advanced: leadIsAdvancedStage(lead), firstName: leadGreetingName(lead), leadId: lead.id, followUp: fu, due, todayISO: tISO};
 }
 // ── AG-100/101/102: whole-book date digest + call priority, computed in code for Ask AI ──
 function buildBookDigest(leads, transactions, commsMap, todayISO){
@@ -2112,6 +2223,7 @@ function buildBookDigest(leads, transactions, commsMap, todayISO){
     if(['Closed'].includes(l.stage)) return;
     resolveLeadDates(l, tDate).forEach(r => {
       if(r.kind==='past-event' || r.kind==='next-step' || r.kind==='other') return;
+      if(r.ambiguous){ unconfirmed.push(l.name+': "'+r.phrase+'"'+(r.anchorISO ? ' written '+fmtDowDate(r.anchorISO) : '')+' is '+agAmbiguousFactLine(r.phrase, r.choices)); return; }
       if(!r.dateISO){ unconfirmed.push(l.name+': "'+r.phrase+'" ('+r.sentence.slice(0,60)+') — written on an earlier day, date unknown; ask the agent'); return; }
       if(r.relative && r.past && daysBetweenLocal(r.dateISO, t) <= 45) unconfirmed.push(l.name+': '+r.label+' "'+r.phrase+'" written '+fmtDowDate(r.anchorISO)+' = '+fmtDowDate(r.dateISO)+' (now past) — confirm whether it happened or was rescheduled');
       add(l, r.dateISO, r.label, r.kind, r.relative ? 'notes said "'+r.phrase+'" on '+fmtDowDate(r.anchorISO) : 'from notes');
@@ -2165,7 +2277,7 @@ function basedOnLine(facts){ return facts && facts.basedOn && facts.basedOn.leng
 // ── AI fix 3: grounding rules for every writer ──
 const AI_GROUNDING_RULES = `GROUNDING RULES (AG-093–104 — breaking these is worse than being vague):
 - Only mention people, dates, appointments or referrals that appear in the data below; if something is missing, leave it out.
-- Dates: copy each date and weekday exactly as FACTS writes it (e.g. "Mon, Nov 30"). Never work out a weekday or a year yourself. A PAST date is never "coming up". A date FACTS calls unknown is never stated. Never invent an appointment, consult or meeting date.
+- Dates: copy each date and weekday exactly as FACTS writes it (e.g. "Mon, Nov 30"). Never work out a weekday or a year yourself. A PAST date is never "coming up". A date FACTS calls unknown is never stated. A date FACTS calls ambiguous must not be stated as decided — ask the client to confirm, naming both dates. Never invent an appointment, consult or meeting date.
 - Stage comes first: a lead at "Spoke With Lead" or any later stage (Showing, Listing Appointment, Under Contract, etc.) is NEVER a "first time / introduce yourself / first outreach" lead, even when no contact is logged. Under Contract = talk about the contract steps and the listed deadlines.
 - Gone quiet: if Contact history says GONE QUIET, acknowledge that time has passed and give a low-pressure reason to reconnect. Never write it as a first contact.
 - Referral: only say someone referred them or passed along their name if the LEAD SOURCE line allows it. Never invent a referrer or "a past client/contact".
@@ -2203,8 +2315,23 @@ function validateAiText(text, facts, opts){
       const said = _VAL_DOW[m[1].toLowerCase().slice(0,3)];
       if(said!=null && said !== agISOToDate(iso).getDay()){ const k='wd'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'weekday', detail: shown.replace(/^\w+, /,'')+' is a '+agWeekdayLong(iso)+', not '+_WEEKDAYS_LONG[said]}); } }
     }
-    if(!facts.allowedDates.has(iso)){ const k='d'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'date', detail: shown+" isn't on this lead's record"}); } }
+    const ambHit = (facts.ambiguousDates||[]).some(a => (a.dateISOs||[]).includes(iso));
+    if(!facts.allowedDates.has(iso) && !ambHit){ const k='d'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'date', detail: shown+" isn't on this lead's record"}); } }
   }
+  (facts.ambiguousDates||[]).forEach(a => {
+    const hits = (a.dateISOs||[]).filter(iso => {
+      const shown = fmtDowDate(iso);
+      const re = new RegExp(shown.replace(/, /g, ',?\\s+').replace(/\s+/g, '\\s+'), 'i');
+      // also bare "Dec 11" / "December 11"
+      const s = String(iso).slice(0,10); const [y,m,d] = s.split('-').map(Number);
+      const mon = ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
+      const monRe = new RegExp('\\b(?:'+mon+'|'+mon.slice(0,3)+')\\.?\\s+'+d+'\\b', 'i');
+      return re.test(text) || monRe.test(text);
+    });
+    if(hits.length===1){
+      issues.push({type:'ambiguous', detail: agAmbiguousFactLine(a.phrase, a.choices)+' — the draft picks only one'});
+    }
+  });
   _VAL_APPT_RE.lastIndex = 0;
   while((m = _VAL_APPT_RE.exec(text))){
     const phrase = m[1];
@@ -2451,7 +2578,13 @@ function detectAndNotify(leadId, leadName, text, sourceLabel) {
     const dismissedRaw = localStorage.getItem('agntai_date_dismissed') || '{}';
     let dismissed = {};
     try { dismissed = JSON.parse(dismissedRaw)||{}; } catch(e){}
-    const fresh = matches.filter(m => !isLeadDateDismissed(leadId, m.dateISO));
+    const fresh = matches.filter(m => {
+      if(m.ambiguous){
+        const k = leadId + '|ambiguous|' + String(m.phrase||'').toLowerCase().trim();
+        return !dismissed[k] && !dismissed[leadId + '|ambiguous'];
+      }
+      return !isLeadDateDismissed(leadId, m.dateISO);
+    });
     if(!fresh.length) { console.log('[DateDetect] all matches previously dismissed — skipping popup'); return; }
     console.log('[DateDetect] dispatching popup with', fresh.length, 'match(es)');
     window.dispatchEvent(new CustomEvent('date-detected', {
@@ -11756,7 +11889,7 @@ RULES:
 - Never use HTML tags
 - WHO TO CALL FIRST (AG-100): use the CALL PRIORITY list in exactly that order, as ONE numbered list with the reason for each. Do not add a second, different "call order" or summary, and don't drop anyone on it (overdue contract deadlines first).
 - DEADLINE / DATE QUESTIONS (AG-101): answer from KEY DATES. "Next week" means the NEXT WEEK range above; list EVERY item in that range (contract deadlines, lease ends, meetings). Mention DATES TO CONFIRM separately as needing confirmation.
-- WEEKDAYS (AG-086/093): weekday words follow the WEEKDAY WORDS table above ("next Friday" = the Friday of next week). Copy dates and weekdays exactly; never compute them.
+- WEEKDAYS (AG-086/093): weekday words follow the WEEKDAY WORDS table above. "next Friday" is the Friday of next week, EXCEPT when the table marks it AMBIGUOUS (this week's coming Friday is only 1–3 days away). Then do not pick a date — ask the confirmation question given in the table, which already has both exact dates. Copy dates and weekdays exactly; never compute them.
 - COUNTS (AG-102): quote TODAY PAGE COUNTS; never make up your own count of high-priority leads.
 - DATES: the CALENDAR FOR THIS LEAD block is the source of truth. Prefer it over notes, next step, or memory. Notes may contain stale relative phrases such as "in 3 days" that no longer match the stored appointment — ignore those when they conflict. If UPCOMING MEETINGS is none, say there is no upcoming meeting; never invent a date, time, or event (for example a "CMA meeting on November 12 at 2pm") that is not listed. Label close of escrow as close of escrow, not a lease, unless the transaction side is tenant or landlord.
 
@@ -11870,6 +12003,13 @@ This format is required so the app can extract just the message for sending. If 
     window._SEND_PENDING_AI = false;
     (async()=>{
       setLoading(true);
+      const lastUser = messages.filter(m=>m.role==='user').pop();
+      const confirm = lastUser && agAskAiNextDayReply(lastUser.content);
+      if(confirm){
+        setMessages(prev=>[...prev, {role:'assistant', content:confirm}]);
+        setLoading(false);
+        return;
+      }
       const history = messages.map(m=>({role:m.role, content:m.content}));
       try {
         const { data } = await callAnthropic({
@@ -11903,6 +12043,15 @@ This format is required so the app can extract just the message for sending. If 
     const newMessages = [...messages, {role:'user', content:msg}];
     setMessages(newMessages);
     setLoading(true);
+
+    // Ambiguous "next [Day]" in the question: answer with the exact confirmation, don't guess.
+    const confirm = agAskAiNextDayReply(msg);
+    if(confirm){
+      setMessages(prev=>[...prev, {role:'assistant', content:confirm}]);
+      setLoading(false);
+      setTimeout(()=>inputRef.current?.focus(), 100);
+      return;
+    }
 
     // Build system context with current lead and communication data
     const freshSystemContext = buildSystemContext(commsByLead, activeLeadId);
@@ -12504,8 +12653,10 @@ function DateConfirmStack() {
       const detail = ev.detail || {};
       if(!detail.matches || !detail.matches.length) return;
       const id = 'dc_' + Date.now() + '_' + Math.random().toString(36).slice(2,6);
-      // All matches selected by default — agents will deselect what they don't want.
-      const selected = new Set(detail.matches.map((_,i)=>i));
+      // Unambiguous dates are selected by default. Ambiguous "next [Day]" dates
+      // start unselected — nothing is saved until the agent picks one of the two.
+      const selected = new Set();
+      (detail.matches||[]).forEach((m,i) => { if(!m.ambiguous) selected.add(i); });
       setCards(prev => [...prev, {
         id,
         leadId: detail.leadId,
@@ -12514,6 +12665,7 @@ function DateConfirmStack() {
         sourceLabel: detail.sourceLabel || 'note',
         matches: detail.matches,
         selected,
+        ambChoice: {},
       }]);
     };
     window.addEventListener('date-detected', handler);
@@ -12530,7 +12682,10 @@ function DateConfirmStack() {
     const card = cardsRef.current.find(c => c.id === id);
     setCards(prev => prev.filter(c => c.id !== id));
     if(!card || !suppressMatches || !suppressMatches.length) return;
-    suppressMatches.forEach(m => rememberDismissedLeadDate(card.leadId, m.dateISO, m.phrase));
+    suppressMatches.forEach(m => {
+      if(m.ambiguous) rememberDismissedLeadDate(card.leadId, 'ambiguous', m.phrase);
+      else rememberDismissedLeadDate(card.leadId, m.dateISO, m.phrase);
+    });
     try { window.dispatchEvent(new CustomEvent('leads-changed')); } catch(e) {}
     // A brand-new lead may still be saving; retry briefly until the row exists.
     for(let attempt=0; attempt<4; attempt++){
@@ -12540,8 +12695,12 @@ function DateConfirmStack() {
           const have = new Set((lead.scheduledTasks||[]).filter(t=>t.status==='dismissed').map(t=>String(t.dueDate||'').slice(0,10)));
           const add = [];
           suppressMatches.forEach(m => {
+            if(m.ambiguous){
+              rememberDismissedLeadDate(card.leadId, 'ambiguous', m.phrase);
+              return;
+            }
             const d = String(m.dateISO).slice(0,10);
-            if(have.has(d)) return; have.add(d);
+            if(!d || d==='ambiguous' || have.has(d)) return; have.add(d);
             add.push({ id:_newTaskId(), dueDate:d, dueTime:null, type:'Deadline', label:'Dismissed date', draftText:'', channel:null,
               status:'dismissed', source:'agent_dismiss', sourceRef:card.sourceLabel||'toast', createdAt:new Date().toISOString() });
           });
@@ -12563,8 +12722,23 @@ function DateConfirmStack() {
     }));
   };
 
+  const pickAmb = (id, idx, iso) => {
+    setCards(prev => prev.map(c => {
+      if(c.id !== id) return c;
+      return {...c, ambChoice: {...(c.ambChoice||{}), [idx]: iso}};
+    }));
+  };
+
   const confirmCard = async (card) => {
-    const chosen = card.matches.filter((_,i) => card.selected.has(i));
+    const chosen = [];
+    card.matches.forEach((m,i) => {
+      if(m.ambiguous){
+        const iso = (card.ambChoice||{})[i];
+        if(iso) chosen.push({...m, dateISO: iso, ambiguous: false});
+      } else if(card.selected.has(i)) {
+        chosen.push(m);
+      }
+    });
     for(const m of chosen) {
       try {
         await dbAddScheduledTask(card.leadId, {
@@ -12580,7 +12754,7 @@ function DateConfirmStack() {
       } catch(e) { console.warn('Failed to save task:', e); }
     }
     // Suppress the rejected ones so we don't pester next save
-    const rejected = card.matches.filter((_,i) => !card.selected.has(i));
+    const rejected = card.matches.filter((m,i) => m.ambiguous ? !(card.ambChoice||{})[i] : !card.selected.has(i));
     try { window.dispatchEvent(new CustomEvent('leads-changed')); } catch(e) {}
     dismissCard(card.id, rejected.length ? rejected : null);
   };
@@ -12589,44 +12763,65 @@ function DateConfirmStack() {
 
   return React.createElement('div',{className:'dc-stack'},
     ...cards.map(card => {
-      const isMulti = card.matches.length > 1;
+      const ambCount = card.matches.filter(m => m.ambiguous).length;
+      const pickedAmb = Object.keys(card.ambChoice||{}).filter(k => (card.ambChoice||{})[k]).length;
+      const selectedCount = card.selected.size + pickedAmb;
+      const isMulti = card.matches.length > 1 || ambCount > 0;
+      const allAmb = ambCount === card.matches.length;
       return React.createElement('div',{key:card.id,className:'dc-card'},
         React.createElement('div',{className:'dc-head'},
           React.createElement('div',{className:'dc-title'},
             '📅 ',
-            isMulti ? `${card.matches.length} dates detected` : 'Date detected',
+            allAmb ? 'Which date?' : (isMulti ? `${card.matches.length} dates detected` : 'Date detected'),
             card.leadName ? React.createElement('span',{style:{fontWeight:400,color:'#6b6760'}}, ' · '+card.leadName) : null
           ),
           React.createElement('button',{className:'dc-x',title:'Dismiss',onClick:()=>dismissCard(card.id, card.matches)},'×')
         ),
         React.createElement('div',{className:'dc-body'},
-          `Add to calendar from this ${card.sourceLabel}?`
+          allAmb ? null : `Add to calendar from this ${card.sourceLabel}?`
         ),
         ...card.matches.map((m, idx) =>
-          React.createElement('div',{key:idx,className:'dc-match-row'},
-            isMulti && React.createElement('input',{
-              type:'checkbox',
-              checked:card.selected.has(idx),
-              onChange:()=>toggleMatch(card.id, idx),
-              style:{cursor:'pointer'}
-            }),
-            React.createElement('div',{className:'dc-match-info'},
-              React.createElement('div',{className:'dc-match-when'}, _formatWhen(m)),
-              React.createElement('div',{className:'dc-match-action'},
-                _matchTaskType(m),
-                m.phrase ? ' · matched: '+m.phrase.trim() : ''
+          m.ambiguous
+            ? React.createElement('div',{key:idx,className:'dc-match-row',style:{display:'block',padding:'8px 0'}},
+                React.createElement('div',{className:'dc-confirm-q'}, m.confirmQuestion || agAmbiguousFactLine(m.phrase, m.choices)),
+                React.createElement('div',{className:'dc-match-action',style:{marginBottom:4}},
+                  _matchTaskType(m),
+                  m.phrase ? ' · matched: '+m.phrase.trim() : '',
+                  ' — pick one to save, or dismiss'
+                ),
+                ...(m.choices||[]).map(ch =>
+                  React.createElement('button',{
+                    key: ch.dateISO,
+                    type:'button',
+                    className:'dc-choice'+(((card.ambChoice||{})[idx]===ch.dateISO)?' is-on':''),
+                    onClick:()=>pickAmb(card.id, idx, ch.dateISO)
+                  }, ch.label || _formatWhen({dateISO: ch.dateISO, timeISO: m.timeISO}))
+                )
               )
-            )
-          )
+            : React.createElement('div',{key:idx,className:'dc-match-row'},
+                isMulti && React.createElement('input',{
+                  type:'checkbox',
+                  checked:card.selected.has(idx),
+                  onChange:()=>toggleMatch(card.id, idx),
+                  style:{cursor:'pointer'}
+                }),
+                React.createElement('div',{className:'dc-match-info'},
+                  React.createElement('div',{className:'dc-match-when'}, _formatWhen(m)),
+                  React.createElement('div',{className:'dc-match-action'},
+                    _matchTaskType(m),
+                    m.phrase ? ' · matched: '+m.phrase.trim() : ''
+                  )
+                )
+              )
         ),
         React.createElement('div',{className:'dc-acts'},
           React.createElement('button',{className:'dc-no',onClick:()=>dismissCard(card.id, card.matches)},'No, dismiss'),
           React.createElement('button',{
             className:'dc-yes',
-            disabled: card.selected.size === 0,
-            style: card.selected.size === 0 ? {opacity:0.5, cursor:'not-allowed'} : {},
+            disabled: selectedCount === 0,
+            style: selectedCount === 0 ? {opacity:0.5, cursor:'not-allowed'} : {},
             onClick:()=>confirmCard(card)
-          }, isMulti ? `Add ${card.selected.size} to calendar` : 'Add to calendar')
+          }, selectedCount===0 ? 'Pick a date to add' : (isMulti ? `Add ${selectedCount} to calendar` : 'Add to calendar'))
         )
       );
     })
