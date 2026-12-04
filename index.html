@@ -588,6 +588,10 @@ body:has(.mov) .dc-stack{display:none;}
 .dc-match-info{flex:1;font-size:12px;}
 .dc-match-when{font-weight:600;color:#1a1916;}
 .dc-match-action{color:#6b6760;font-size:11px;margin-top:1px;}
+.dc-confirm-q{font-size:12.5px;color:#1a1916;line-height:1.45;margin:0 0 8px;}
+.dc-choice{display:block;width:100%;text-align:left;padding:8px 10px;margin:4px 0 0;border:1px solid #e8e6e2;border-radius:8px;background:#fff;cursor:pointer;font:inherit;color:#1a1916;}
+.dc-choice:hover{border-color:#1a6b4a;}
+.dc-choice.is-on{border-color:#1a6b4a;background:#f1f8f4;font-weight:600;}
 .dc-acts{display:flex;gap:6px;justify-content:flex-end;margin-top:8px;}
 .dc-acts button{padding:6px 12px;border-radius:6px;font-size:12px;font-family:inherit;font-weight:500;cursor:pointer;border:1px solid;}
 .dc-yes{background:#1a6b4a;color:white;border-color:#1a6b4a;}
@@ -935,7 +939,7 @@ async function dbLoadLeads() {
   if(!user) return [];
   const { data, error } = await db.from('leads').select('*').eq('agent_id', user.id).order('created_at', { ascending: false });
   if (error) { console.error('Load error:', error); return []; }
-  return data.map(r => ({
+  const rows = data.map(r => ({
     id: r.id, name: r.name, phone: r.phone||'', email: r.email||'',
     source: (r.source==='Lead Generation'?'Lead Gen':r.source)||'Other', type: r.type||'Buyer', stage: r.stage||'New',
     lastContact: r.last_contact||'', notes: r.notes||'', nextStep: r.next_step||'',
@@ -951,7 +955,11 @@ async function dbLoadLeads() {
     protocolStartedAt: r.protocol_started_at||null,
     sphereCategory: r.sphere_category||null,
     isDemo: r.is_demo||false,
+    createdAt: r.created_at||null, // AG-094/097: anchor for relative dates in notes / Next Step (read-only)
   }));
+  rows.forEach(_trackLoadedLeadText);
+  try { window._AGNTAI_LEAD_NAMES = rows.map(x => x.name).filter(Boolean); } catch(e) {} // AG-093–104 validator: other leads' names
+  return rows;
 }
 
 async function dbLoadLead(leadId) {
@@ -974,6 +982,7 @@ async function dbLoadLead(leadId) {
     protocolStartedAt: r.protocol_started_at||null,
     sphereCategory: r.sphere_category||null,
     isDemo: r.is_demo||false,
+    createdAt: r.created_at||null,
   };
 }
 
@@ -1001,6 +1010,7 @@ async function dbSaveLead(lead, opts={}) {
     updated_at: new Date().toISOString(),
   };
   if(!opts.withNextStep) delete row.next_step;
+  try { _recordLeadTextChanges(lead, !!opts.withNextStep); } catch(e) {} // AG-094/097: remember the day notes / Next Step were written
   const { error } = await db.from('leads').upsert(row);
   if (error) console.error('Save error:', error.message);
 }
@@ -1146,15 +1156,19 @@ function _textDeadlinesForLead(lead) {
   const add = (m, sourceField) => {
     const isLease = _LEASE_RE.test(m.sentence||'');
     if(!_ABS_DATE_RE.test(m.phrase) && !_ABS_DATE_RE.test(m.sentence||'')) return;
-    if(sourceField === 'notes' && !isLease) return; // notes: only lease ends
+    // notes: lease ends, plus (AG-103) contract deadlines and meetings written with a real date
+    const _kind = isLease ? 'lease' : agDateKind(m.sentence, sourceField);
+    if(sourceField === 'notes' && !['lease','contract','meeting'].includes(_kind)) return;
+    if(_kind === 'past-event') return;
     if(isLeadDateDismissed(lead.id, m.dateISO, lead)) return;
-    const key = m.dateISO + '|' + (isLease ? 'lease' : 'ns');
+    const key = m.dateISO + '|' + (isLease ? 'lease' : (sourceField==='notes' ? 'nt' : 'ns'));
     if(seen.has(key)) return;
     seen.add(key);
     const _clean = (t) => String(t||'').replace(/\s+,/g, ',').replace(/,(?=\S)/g, ', ').replace(/\s{2,}/g,' ').trim();
     const sentence = _clean(m.sentence);
     const label = isLease ? 'Lease Ends' : (sentence || 'Deadline').slice(0, 60);
     out.push({
+      kind: _kind, kindLabel: _kind==='next-step' ? 'Next Step' : agKindLabel(_kind, m.sentence), // AG-103
       id: 'txt_'+lead.id+'_'+key.replace(/[^a-z0-9]/gi,''),
       date: m.dateISO,
       time: m.timeISO || null,
@@ -1171,8 +1185,11 @@ function _textDeadlinesForLead(lead) {
     });
   };
   try {
-    extractDatesFromText(lead.nextStep || '').forEach(m => add(m, 'nextStep'));
-    extractDatesFromText(lead.notes || '').forEach(m => add(m, 'notes'));
+    // AG-093: real dates already gone by still sit on their own calendar day (e.g. an overdue contingency),
+    // but sentences written in the past tense ("listing expired Nov 30") are history, not deadlines.
+    const _keep = m => !(m.past && m.pastTense);
+    extractDatesFromText(lead.nextStep || '', {includePast:true}).filter(_keep).forEach(m => add(m, 'nextStep'));
+    extractDatesFromText(lead.notes || '', {includePast:true}).filter(_keep).forEach(m => add(m, 'notes'));
   } catch(e) { console.warn('[AG-043] text deadline scan failed', e); }
   return out;
 }
@@ -1193,6 +1210,26 @@ function openHouseCalendarItems(openHouses) {
     raw: oh,
   }));
 }
+// AG-103: one label per kind of date. A task saved from a "Date detected" toast ("Reminder Ivan",
+// "Inspection Ivan") takes its kind from the notes sentence with the same date (appraisal → Appraisal
+// Deadline, lease ends → Lease Ends); Add Lead follow-ups are "Follow-up".
+function _taskKind(t, lead, getDates){
+  const type = String(t.type||'');
+  if(t.sourceRef==='add-lead' || /^follow[- ]?up$/i.test(type)) return {kind:'follow-up', label:'Follow-up'};
+  if(/^(reminder|inspection|appointment|closing|deadline|task|showing)$/i.test(type) || t.source==='agent_save'){
+    try {
+      const d = String(t.dueDate).slice(0,10);
+      const hit = (getDates()||[]).find(r => r.dateISO===d && ['lease','contract','meeting'].includes(r.kind));
+      if(hit) return {kind: hit.kind, label: agKindLabel(hit.kind, hit.sentence)};
+    } catch(e) {}
+  }
+  if(/^lease ends$/i.test(type)) return {kind:'lease', label:'Lease Ends'};
+  if(/(deadline|due)$/i.test(type)) return {kind:'contract', label:type};
+  if(/^(listing presentation|consult)$/i.test(type)) return {kind:'meeting', label:type};
+  if(/^(inspection|closing)$/i.test(type)) return {kind:'contract', label: type==='Inspection' ? 'Inspection Deadline' : 'Closing'};
+  if(/^(appointment|showing)$/i.test(type)) return {kind:'meeting', label:type};
+  return {kind:'task', label: t.label || type || 'Task'};
+}
 function buildCalendarItems(leads, transactions) {
   const items = [];
   (leads||[]).forEach(lead => {
@@ -1206,16 +1243,20 @@ function buildCalendarItems(leads, transactions) {
         status: 'confirmed',
         type: a.type || 'Appointment',
         label: a.type || 'Appointment',
+        kind: 'meeting', kindLabel: a.type || 'Appointment',
         notes: a.notes || '',
         lead,
         leadId: lead.id,
         raw: a,
       });
     });
+    let _leadDates = null; // AG-103: lazily resolved notes/Next Step dates, to name a task by what it is
     (lead.scheduledTasks||[]).forEach(t => {
       if(!t.dueDate) return;
       if(t.status === 'dismissed' || t.status === 'done') return; // hide from calendar
+      const _tk = _taskKind(t, lead, () => (_leadDates = _leadDates || resolveLeadDates(lead)));
       items.push({
+        kind: _tk.kind, kindLabel: _tk.label,
         id: 'tsk_'+t.id,
         date: t.dueDate,
         time: t.dueTime || null,
@@ -1256,6 +1297,7 @@ function buildCalendarItems(leads, transactions) {
     deadlines.forEach(([label, date]) => {
       if(!date) return;
       items.push({
+        kind: label==='Lease Ends' ? 'lease' : 'contract', kindLabel: label,
         id: 'dl_'+tx.id+'_'+label.replace(/\s+/g,''),
         date,
         time: null,
@@ -1299,7 +1341,7 @@ const _DAYS = {sun:0,sunday:0,mon:1,monday:1,tue:2,tues:2,tuesday:2,wed:3,wednes
 
 // Phrases that mean the date is PAST. If a sentence contains both a date
 // reference and any of these, we skip it.
-const _PAST_MARKERS = /\b(called|texted|emailed|spoke|met|saw|showed|toured|sent|did|had|was|were|did not|didn't|didnt|wasn't|wasnt|attended|missed)\b/i;
+const _PAST_MARKERS = /\b(called|texted|emailed|spoke|met|saw|showed|toured|sent|did|had|was|were|did not|didn't|didnt|wasn't|wasnt|attended|missed|expired|ended)\b/i;
 
 // Action verbs we recognize → human-friendly label
 function _inferAction(textBefore, textAfter) {
@@ -1365,6 +1407,9 @@ function _fmtTime(t) {
 //   "this Friday"  → the coming Friday of this week (today if today is Friday).
 //   "Friday"/"on Friday" → the next upcoming Friday (a week out if today is Friday).
 function _weekdayDate(today, targetDow, qualifier, sameDayIsToday) {
+  // "next" always means the Friday (etc.) of the following Mon–Sun week (AG-086).
+  // When this week's coming day is only 1–3 days away, do NOT use this date alone —
+  // call agNextWeekdayAmbiguity and ask the user to pick. 0 days (said on that day) is not ambiguous.
   const todayDow = today.getDay();
   const d = new Date(today);
   const q = (qualifier||'').toLowerCase();
@@ -1402,7 +1447,9 @@ function extractDatesFromText(text, opts={}) {
 
   for(const sentence of sentences) {
     // Skip past-tense sentences entirely. "Called Tuesday at 2pm" = past.
-    if(_PAST_MARKERS.test(sentence)) continue;
+    // AG-093: opts.includePast (facts for the AI) keeps them, flagged pastTense.
+    const _pastTense = _PAST_MARKERS.test(sentence);
+    if(_pastTense && !opts.includePast) continue;
     const lower = sentence.toLowerCase();
 
     // Look for an optional time anywhere in the sentence to attach to any date we find.
@@ -1432,34 +1479,43 @@ function extractDatesFromText(text, opts={}) {
     // Checked BEFORE plain day-of-week so we capture the time band too.
     m = lower.match(/\b(?:(this|next)\s+)?(sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\s+(morning|afternoon|evening|night)\b/);
     if(m) {
-      const d = _weekdayDate(today, _DAYS[m[2]], m[1], !!opts.sameDayIsToday);
-      m = [m[0], m[2], m[3]];
-      const bandTime = m[2] === 'morning' ? {hh:9, mm:0}
-                    : m[2] === 'afternoon' ? {hh:14, mm:0}
-                    : m[2] === 'evening' ? {hh:18, mm:0}
+      const bandTime = m[3] === 'morning' ? {hh:9, mm:0}
+                    : m[3] === 'afternoon' ? {hh:14, mm:0}
+                    : m[3] === 'evening' ? {hh:18, mm:0}
                     : {hh:19, mm:0};
-      _push(d, m[0], sentence, 'high', detectedTime || bandTime);
+      const time = detectedTime || bandTime;
+      if((m[1]||'').toLowerCase()==='next'){
+        const amb = agNextWeekdayAmbiguity(today, _DAYS[m[2]]);
+        if(amb.ambiguous){ _pushAmbiguous(m[0], sentence, time, amb); continue; }
+      }
+      const d = _weekdayDate(today, _DAYS[m[2]], m[1], !!opts.sameDayIsToday);
+      _push(d, m[0], sentence, 'high', time);
       continue;
     }
 
     // PATTERN 3: "next Monday", "this Friday", "Tuesday"
     m = lower.match(/\b(this|next|on)?\s*(sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/);
     if(m) {
+      if((m[1]||'').toLowerCase()==='next'){
+        const amb = agNextWeekdayAmbiguity(today, _DAYS[m[2]]);
+        if(amb.ambiguous){ _pushAmbiguous(m[0].trim(), sentence, detectedTime, amb); continue; }
+      }
       const d = _weekdayDate(today, _DAYS[m[2]], m[1], !!opts.sameDayIsToday);
       _push(d, m[0].trim(), sentence, 'high', detectedTime);
       continue;
     }
 
-    // PATTERN 4: "May 20", "January 5th", "Jan 20 at 5pm"
-    m = lower.match(/\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\s+(\d{1,2})(?:st|nd|rd|th)?\b/);
+    // PATTERN 4: "May 20", "January 5th", "Jan 20 at 5pm", "Nov 30, 2026"
+    // AG-093: an explicit year is used as written (Nov 30, 2026 stays 2026 — it was rolled to
+    // 2027, a Tuesday). Without a year, a date up to 60 days back is a recent PAST date, not next year.
+    m = lower.match(/\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4})\b)?/);
     if(m) {
       const mo = _MONTHS[m[1]];
       const day = parseInt(m[2],10);
       if(day >= 1 && day <= 31) {
         let yr = today.getFullYear();
-        const d = new Date(yr, mo, day);
-        // If the date is in the past, assume next year
-        if(d < today) d.setFullYear(yr+1);
+        const d = m[3] ? new Date(parseInt(m[3],10), mo, day) : new Date(yr, mo, day);
+        if(!m[3] && d < today && (today - d) > 60*86400000) d.setFullYear(yr+1);
         _push(d, m[0], sentence, 'high', detectedTime);
         continue;
       }
@@ -1476,8 +1532,27 @@ function extractDatesFromText(text, opts={}) {
     }
   }
 
+  function _pushAmbiguous(phrase, sentence, time, amb) {
+    const key = 'amb|' + phrase.toLowerCase();
+    if(seen.has(key)) return;
+    seen.add(key);
+    results.push({
+      dateISO: null,
+      timeISO: time ? _fmtTime(time) : null,
+      phrase,
+      sentence: sentence.trim(),
+      action: _inferAction('', sentence),
+      confidence: 'high',
+      past: false,
+      pastTense: _PAST_MARKERS.test(sentence),
+      ambiguous: true,
+      choices: amb.choices,
+      confirmQuestion: amb.confirmQuestion,
+    });
+  }
+
   function _push(date, phrase, sentence, confidence, time) {
-    if(date < today) return; // future-only
+    if(date < today && !opts.includePast) return; // future-only (opts.includePast: keep, flagged past)
     const iso = _toISODate(date);
     const key = iso + '|' + phrase.toLowerCase();
     if(seen.has(key)) return;
@@ -1492,6 +1567,8 @@ function extractDatesFromText(text, opts={}) {
       sentence: sentence.trim(),
       action: _inferAction(before, after),
       confidence,
+      past: date < today,
+      pastTense: _PAST_MARKERS.test(sentence),
     });
   }
 
@@ -1661,11 +1738,13 @@ function daysBetweenLocal(fromISO, toISO){
 }
 // AG-090: absolute + correctly relative date labels for the AI.
 const _WEEKDAYS_LONG = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-function fmtDowDate(iso){ // "Tue, Nov 17"
+function fmtDowDate(iso, opts){ // "Tue, Nov 17" ("Sat, Jan 2, 2027" when not this year; opts.year forces the year)
   const s = String(iso||'').slice(0,10); const [y,m,d] = s.split('-').map(Number);
   if(!y||!m||!d) return s;
   const dt = new Date(y, m-1, d);
-  return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][dt.getDay()]+', '+['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m-1]+' '+d;
+  const thisYear = (opts && opts.todayISO) ? Number(String(opts.todayISO).slice(0,4)) : new Date().getFullYear();
+  const withYear = (opts && opts.year) || y !== thisYear;
+  return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][dt.getDay()]+', '+['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m-1]+' '+d+(withYear ? ', '+y : '');
 }
 // today / tomorrow / "this Tuesday" (the coming one, 2–6 days out) / "next Tuesday" (7–13 days out) / "in N days".
 function relativeDayLabel(iso, todayISO){
@@ -1681,21 +1760,238 @@ function relativeDayLabel(iso, todayISO){
   if(diff<=13) return 'next '+wd+', in '+diff+' days';
   return 'in '+diff+' days';
 }
-// AG-090: resolve every date phrase in a lead's Next Step + notes to an absolute date.
-function resolvedLeadDateLines(lead, todayDate){
+// ── AG-093–104: ONE shared date helper set (Date detected, Today, Ask AI, the parser, drafts) ──
+// Weekdays, "N days overdue", "this/next <weekday>" are worked out HERE in code; the AI gets the
+// finished strings and is told to copy them.
+function agISOToDate(iso){ const [y,m,d] = String(iso).slice(0,10).split('-').map(Number); return new Date(y, m-1, d); }
+function agAddDays(iso, n){ const dt = agISOToDate(iso); dt.setDate(dt.getDate()+n); return localTodayStr(dt); }
+function agWeekdayLong(iso){ return _WEEKDAYS_LONG[agISOToDate(iso).getDay()]; }
+// Plain relative wording vs today: "today", "tomorrow", "yesterday", "in 4 days", "3 days ago".
+function agRelWords(iso, todayISO){
+  const diff = daysBetweenLocal(todayISO || localTodayStr(new Date()), iso);
+  if(diff===0) return 'today'; if(diff===1) return 'tomorrow'; if(diff===-1) return 'yesterday';
+  return diff>0 ? 'in '+diff+' days' : Math.abs(diff)+' days ago';
+}
+// "Mon, Nov 30, 2026 (3 days ago)"
+function agDateWithRel(iso, todayISO){ return fmtDowDate(iso, {year:true})+' ('+agRelWords(iso, todayISO)+')'; }
+// "Overdue by 17 days" / "Due today" / null (future)
+function agOverdueLabel(iso, todayISO){
+  if(!iso) return null;
+  const diff = daysBetweenLocal(todayISO || localTodayStr(new Date()), iso);
+  if(diff===0) return 'Due today';
+  if(diff<0) return 'Overdue by '+Math.abs(diff)+' day'+(diff===-1?'':'s');
+  return null;
+}
+// "this/next <weekday>" for every weekday, using the PARSER's rule (_weekdayDate, AG-086):
+// "next Friday" = the Friday of NEXT week (weeks run Mon–Sun). Ask AI gets this table so the
+// assistant and the parser always agree.
+function agWeekdayTable(todayISO){
+  const t = agISOToDate(todayISO || localTodayStr(new Date()));
+  const order = [1,2,3,4,5,6,0];
+  return order.map(dow => {
+    const th = localTodayStr(_weekdayDate(t, dow, 'this'));
+    const nx = localTodayStr(_weekdayDate(t, dow, 'next'));
+    const amb = agNextWeekdayAmbiguity(t, dow);
+    if(amb.ambiguous) return 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th)+'; next '+_WEEKDAYS_LONG[dow]+' = AMBIGUOUS ('+agAmbiguousFactLine('next '+_WEEKDAYS_LONG[dow], amb.choices)+') — ask: '+amb.confirmQuestion;
+    return 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th)+'; next '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(nx);
+  });
+}
+// Mon–Sun range of next week (and this week) for "next week" questions.
+function agWeekRanges(todayISO){
+  const t = todayISO || localTodayStr(new Date());
+  const dow = agISOToDate(t).getDay();
+  const thisMon = agAddDays(t, -((dow+6)%7));
+  return {thisStart: thisMon, thisEnd: agAddDays(thisMon, 6), nextStart: agAddDays(thisMon, 7), nextEnd: agAddDays(thisMon, 13)};
+}
+// "Friday, Dec 11 (next week)" / "tomorrow, Friday, Dec 4" / "Friday, Dec 4".
+// "tomorrow" is used only when the date really is tomorrow.
+function agConfirmDateLabel(iso, todayISO, opts){
+  const tISO = todayISO || localTodayStr(new Date());
+  const s = String(iso||'').slice(0,10);
+  const [y,m,d] = s.split('-').map(Number);
+  if(!y||!m||!d) return s;
+  const mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m-1];
+  const thisYear = Number(String(tISO).slice(0,4));
+  let label = agWeekdayLong(s)+', '+mon+' '+d+(y !== thisYear ? ', '+y : '');
+  if(opts && opts.nextWeek) return label+' (next week)';
+  if(daysBetweenLocal(tISO, s)===1) return 'tomorrow, '+label;
+  return label;
+}
+// When "next [Day]" is said and this week's coming [Day] is only 1–3 days away, the
+// phrase is ambiguous: don't pick a date. 0 days (said on that day) is not ambiguous;
+// 4+ days away, or the day already passed this week, keeps the AG-086 rule
+// (the [Day] of the following Mon–Sun week). Weeks run Mon–Sun.
+function agNextWeekdayAmbiguity(today, targetDow){
+  // Duck-type Date (vm tests may pass a Date from another realm, so instanceof can fail).
+  const src = (today && typeof today.getFullYear === 'function')
+    ? today
+    : (typeof today === 'string' && /^\d{4}-\d{2}-\d{2}/.test(today) ? agISOToDate(today) : new Date(today));
+  const t = new Date(src.getFullYear(), src.getMonth(), src.getDate());
+  const todayDow = t.getDay();
+  const todayMon = todayDow === 0 ? 7 : todayDow;
+  const targetMon = targetDow === 0 ? 7 : targetDow;
+  const daysUntilThis = targetMon - todayMon; // 0 = today; 1–6 = later this week; <0 = already passed
+  const thisDate = new Date(t); thisDate.setDate(thisDate.getDate() + daysUntilThis);
+  const nextDate = _weekdayDate(t, targetDow, 'next');
+  const thisISO = localTodayStr(thisDate);
+  const nextISO = localTodayStr(nextDate);
+  const tISO = localTodayStr(t);
+  const ambiguous = daysUntilThis >= 1 && daysUntilThis <= 3;
+  const choices = [
+    {dateISO: nextISO, role:'next-week', label: agConfirmDateLabel(nextISO, tISO, {nextWeek:true})},
+    {dateISO: thisISO, role:'this-week', label: agConfirmDateLabel(thisISO, tISO)},
+  ];
+  const confirmQuestion = ambiguous
+    ? 'Got it, just to confirm, do you mean '+choices[0].label+' or '+choices[1].label+'?'
+    : null;
+  return {ambiguous, thisISO, nextISO, daysUntilThis, choices, confirmQuestion, todayISO: tISO};
+}
+function agAmbiguousFactLine(phrase, choices){
+  const a = (choices||[]).map(c => fmtDowDate(c.dateISO || c));
+  return 'ambiguous: '+a.join(' or ')+', confirm with the client'+(phrase ? ' ("'+phrase+'")' : '');
+}
+// If the user's Ask AI question contains an ambiguous "next [Day]", return the
+// confirmation question (exact dates, built in code). Otherwise null — let the AI answer.
+function agAskAiNextDayReply(text, todayDate){
+  const today = todayDate ? new Date(todayDate) : new Date();
+  today.setHours(0,0,0,0);
+  const re = /\bnext\s+(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat)\b/gi;
+  const seen = new Set();
+  const questions = [];
+  let m;
+  while((m = re.exec(String(text||'')))){
+    const dow = _DAYS[m[1].toLowerCase()];
+    if(dow==null || seen.has(dow)) continue;
+    const amb = agNextWeekdayAmbiguity(today, dow);
+    if(amb.ambiguous){ seen.add(dow); questions.push(amb.confirmQuestion); }
+  }
+  return questions.length ? questions.join('\n\n') : null;
+}
+
+function agDatesBlock(todayISO){
+  const t = todayISO || localTodayStr(new Date());
+  const w = agWeekRanges(t);
+  return 'TODAY IS '+fmtDowDate(t, {year:true})+'. Tomorrow is '+fmtDowDate(agAddDays(t,1))+'.\n'+
+    'THIS WEEK = '+fmtDowDate(w.thisStart)+' – '+fmtDowDate(w.thisEnd)+'. NEXT WEEK = '+fmtDowDate(w.nextStart)+' – '+fmtDowDate(w.nextEnd)+'.\n'+
+    'WEEKDAY WORDS (the app\'s rule — use exactly these): '+agWeekdayTable(t).join(' | ');
+}
+
+// ── When was a lead's Next Step / notes written? (anchor for relative words) ──
+// "Call Mona Monday" written Mon Nov 16 means Nov 16 — not the next Monday after today (AG-097),
+// and "listing consult next Friday" written Thu Nov 12 means Nov 20 — not Dec 11 (AG-094).
+// Source: a per-browser record made when the text is saved (key = lead + field + text hash),
+// else the lead's created_at (the text was typed in Add Lead/import). No new DB column.
+const _TXT_ANCHOR_KEY = 'agntai_text_written_v1';
+function _txtHash(s){ let h = 2166136261; const t = String(s||'').trim(); for(let i=0;i<t.length;i++){ h ^= t.charCodeAt(i); h = Math.imul(h, 16777619); } return (h>>>0).toString(36); }
+function rememberLeadTextWritten(leadId, field, text, iso){
+  if(!leadId || !String(text||'').trim()) return;
+  try {
+    const st = JSON.parse(localStorage.getItem(_TXT_ANCHOR_KEY)||'{}')||{};
+    st[leadId+'|'+field] = {h:_txtHash(text), d:(iso||localTodayStr(new Date()))};
+    localStorage.setItem(_TXT_ANCHOR_KEY, JSON.stringify(st));
+  } catch(e) {}
+}
+function leadTextAnchorISO(lead, field){
+  if(!lead) return null;
+  const text = lead[field];
+  try {
+    const st = JSON.parse(localStorage.getItem(_TXT_ANCHOR_KEY)||'{}')||{};
+    const rec = st[lead.id+'|'+field];
+    if(rec && rec.h === _txtHash(text) && /^\d{4}-\d{2}-\d{2}$/.test(rec.d)) return rec.d;
+  } catch(e) {}
+  if(lead.createdAt){ const d = new Date(lead.createdAt); if(!isNaN(d)) return localTodayStr(d); }
+  return null;
+}
+// Called from dbSaveLead / dbLoadLeads: notes or Next Step that changed get today's date.
+const _LOADED_LEAD_TEXT = {};
+function _trackLoadedLeadText(lead){ if(lead && lead.id) _LOADED_LEAD_TEXT[lead.id] = {notes: lead.notes||'', nextStep: lead.nextStep||''}; }
+function _recordLeadTextChanges(lead, withNextStep){
+  if(!lead || !lead.id) return;
+  const prev = _LOADED_LEAD_TEXT[lead.id];
+  const fields = withNextStep ? ['notes','nextStep'] : ['notes'];
+  fields.forEach(f => {
+    const now = lead[f]||'';
+    if(!prev || (prev[f]||'') !== now) rememberLeadTextWritten(lead.id, f, now);
+  });
+  _LOADED_LEAD_TEXT[lead.id] = {notes: lead.notes||'', nextStep: withNextStep ? (lead.nextStep||'') : ((prev && prev.nextStep) || lead.nextStep || '')};
+}
+
+// What kind of date a sentence describes (one classification for facts, Ask AI, Calendar).
+function agDateKind(sentence, field){
+  const s = String(sentence||'');
+  if(/\blease\b/i.test(s) && /\b(end|ends|ending|expire|expires|expiring|expiry|expiration|up|over)\b/i.test(s)) return 'lease';
+  if(/\b(expired|sold|closed on|ended|cleared|happened|was on)\b/i.test(s)) return 'past-event';
+  if(/\b(contingenc(y|ies)|inspection|appraisal|loan|escrow|deposit|removal|deadline|close by|closing|close of escrow|coe)\b/i.test(s)) return 'contract';
+  if(/\b(presentation|consult|consultation|appointment|appt|meeting|showing|tour|walk-?through|open house|listing appt)\b/i.test(s)) return 'meeting';
+  if(field==='nextStep') return 'next-step';
+  return 'other';
+}
+function agKindLabel(kind, sentence){
+  const s = String(sentence||'').toLowerCase();
+  if(kind==='lease') return 'Lease Ends';
+  if(kind==='contract'){
+    if(/appraisal/.test(s)) return 'Appraisal Deadline';
+    if(/inspection/.test(s)) return 'Inspection Deadline';
+    if(/loan/.test(s)) return 'Loan Deadline';
+    if(/deposit/.test(s)) return 'Deposit Due';
+    if(/contingenc/.test(s)) return 'Contingency Deadline';
+    if(/clos|escrow|coe/.test(s)) return 'Closing';
+    return 'Deadline';
+  }
+  if(kind==='meeting'){
+    if(/listing presentation/.test(s)) return 'Listing Presentation';
+    if(/consult/.test(s)) return 'Consult';
+    if(/showing|tour/.test(s)) return 'Showing';
+    if(/open house/.test(s)) return 'Open House';
+    return 'Appointment';
+  }
+  if(kind==='next-step') return 'Next Step';
+  if(kind==='follow-up') return 'Follow-up';
+  if(kind==='past-event') return 'Past';
+  return 'Date';
+}
+
+// Every date phrase in Next Step + notes, resolved from the day the text was written.
+// Returns [{field, src, phrase, sentence, dateISO|null, relative, anchorISO, past, kind, label}]
+function resolveLeadDates(lead, todayDate){
   const today = todayDate ? new Date(todayDate) : new Date(); today.setHours(0,0,0,0);
   const tISO = localTodayStr(today);
   const out = [];
-  const add = (src, text, sameDay) => {
-    try {
-      extractDatesFromText(text||'', {today, sameDayIsToday: sameDay}).forEach(r => {
-        out.push(`"${r.phrase}" in ${src} = ${fmtDowDate(r.dateISO)} (${relativeDayLabel(r.dateISO, tISO)})`);
-      });
-    } catch(e) {}
-  };
-  add('Next step', lead && lead.nextStep, true);
-  add('notes', lead && lead.notes, false);
+  if(!lead) return out;
+  [['nextStep','Next step',true],['notes','notes',false]].forEach(([field, src, sameDay]) => {
+    const text = String(lead[field]||'');
+    if(!text.trim()) return;
+    const anchorISO = leadTextAnchorISO(lead, field);
+    const base = anchorISO ? agISOToDate(anchorISO) : today;
+    let found = [];
+    try { found = extractDatesFromText(text, {today: base, sameDayIsToday: sameDay, includePast: true}); } catch(e) {}
+    // "today" in a Next Step = the day it was written
+    if(field==='nextStep' && /\btoday\b/i.test(text) && !found.length) found.push({dateISO: anchorISO||tISO, phrase:'today', sentence:text.trim(), action:null});
+    found.forEach(r => {
+      const kind = agDateKind(r.sentence, field);
+      if(r.ambiguous){
+        out.push({field, src, phrase:r.phrase, sentence:r.sentence, dateISO: null, relative: true, anchorISO, past: false, kind,
+          label: agKindLabel(kind, r.sentence), action: r.action||null, ambiguous: true, choices: r.choices, confirmQuestion: r.confirmQuestion});
+        return;
+      }
+      const relative = !_ABS_DATE_RE.test(r.phrase);
+      const iso = (relative && !anchorISO) ? null : r.dateISO;
+      out.push({field, src, phrase:r.phrase, sentence:r.sentence, dateISO: iso, relative, anchorISO: relative ? anchorISO : null,
+        past: iso ? iso < tISO : false, kind, label: agKindLabel(kind, r.sentence), action: r.action||null});
+    });
+  });
   return out;
+}
+// AG-090 (kept): "<phrase> in <src> = <date> (<rel>)" lines, now anchored to when the text was written.
+function resolvedLeadDateLines(lead, todayDate){
+  const today = todayDate ? new Date(todayDate) : new Date(); today.setHours(0,0,0,0);
+  const tISO = localTodayStr(today);
+  return resolveLeadDates(lead, today).map(r => {
+    const written = r.relative && r.anchorISO && r.anchorISO !== tISO ? ' [written '+fmtDowDate(r.anchorISO)+']' : '';
+    if(r.ambiguous) return `"${r.phrase}" in ${r.src}${written} = ${agAmbiguousFactLine(r.phrase, r.choices)}`;
+    if(!r.dateISO) return `"${r.phrase}" in ${r.src} = date unknown (written on an earlier day; do not state a date)`;
+    return `"${r.phrase}" in ${r.src}${written} = ${fmtDowDate(r.dateISO, {year:true})} (${r.past ? (r.kind==='past-event' ? agRelWords(r.dateISO, tISO)+', already happened' : 'PAST, '+agRelWords(r.dateISO, tISO)) : relativeDayLabel(r.dateISO, tISO)})`;
+  });
 }
 function resolvedDatesBlock(lead, todayDate){
   const today = todayDate ? new Date(todayDate) : new Date();
@@ -1703,27 +1999,387 @@ function resolvedDatesBlock(lead, todayDate){
   const lines = resolvedLeadDateLines(lead, today);
   return `TODAY IS ${fmtDowDate(tISO)}, ${tISO.slice(0,4)}.`+(lines.length ? `\nDATES IN NOTES/NEXT STEP, RESOLVED (use these, not the relative words): `+lines.join('; ') : '');
 }
-const AI_DATE_WORDING_RULES = `DATE WORDING RULES (AG-090):
+const AI_DATE_WORDING_RULES = `DATE WORDING RULES (AG-090/093):
 - Relative words in notes ("Friday", "next Tuesday", "this weekend") were written on an earlier day. Never copy them as-is. Use the RESOLVED date given (e.g. "Tue, Nov 17") or a relative word that is correct for TODAY.
-- "this <weekday>" = the coming one within the next 6 days; "next <weekday>" = 7–13 days out. A date 4 days away is "this Tuesday", never "next Tuesday". When in doubt, write the weekday with the date ("Tuesday, Nov 17").
-- If a Next Step or task is marked TODAY, say it is today (e.g. "call today to schedule the listing consult"), not a future week.`;
+- Copy every date AND weekday exactly as the data gives it. Never work out a weekday or a year yourself. A date marked PAST stays in the past. A date marked "unknown" is not stated.
+- "this <weekday>" = the coming one within the next 6 days; "next <weekday>" = 7–13 days out, EXCEPT when FACTS marks "next <weekday>" as ambiguous (this week's coming day is only 1–3 days away). Then do not pick either date — ask the client to confirm, using the exact wording in FACTS.
+- A date 4 days away is "this Tuesday", never "next Tuesday". When in doubt, write the weekday with the date ("Tuesday, Nov 17").
+- If a Next Step or task is marked TODAY, say it is today (e.g. "call today to schedule the listing consult"), not a future week. If it is marked OVERDUE, say it was due on that date.`;
 
-// AG-089: is this lead's Next Step / follow-up due today? Returns a short reason or null.
-function leadDueTodayReason(lead, todayDate){
+// Follow-up date (Add Lead "Follow-up date" is saved as a Follow-up scheduled task — AG-047).
+const _TASK_CLOSED = ['done','dismissed','cancelled','completed'];
+function leadFollowUpInfo(lead, todayISO){
+  if(!lead) return null;
+  const t = todayISO || localTodayStr(new Date());
+  const fu = (lead.scheduledTasks||[]).filter(x => x && x.dueDate && !_TASK_CLOSED.includes(String(x.status||'').toLowerCase())
+    && (x.sourceRef==='add-lead' || /^follow[- ]?up$/i.test(String(x.type||'')))).map(x => String(x.dueDate).slice(0,10)).sort();
+  if(lead.followUpDate) fu.push(String(lead.followUpDate).slice(0,10));
+  if(!fu.length) return null;
+  const upcoming = fu.filter(d => d >= t).sort()[0];
+  const iso = upcoming || fu.sort()[fu.length-1];
+  return {dateISO: iso, past: iso < t, label: fmtDowDate(iso), rel: agRelWords(iso, t)};
+}
+
+// AG-089 + AG-097: is this lead due today or OVERDUE? Returns {kind:'today'|'overdue', days, dateISO, text} or null.
+function leadDueInfo(lead, todayDate){
   if(!lead) return null;
   const today = todayDate ? new Date(todayDate) : new Date(); today.setHours(0,0,0,0);
   const tISO = localTodayStr(today);
-  const st = (lead.scheduledTasks||[]).find(t => t && String(t.dueDate||'').slice(0,10)===tISO && !['done','dismissed','cancelled','completed'].includes(String(t.status||'').toLowerCase()));
-  if(st) return 'Scheduled for today: '+(st.label||st.type||'follow-up');
-  if(lead.followUpDate && String(lead.followUpDate).slice(0,10)===tISO) return 'Follow-up date is today';
-  const ns = (lead.nextStep||'').trim();
-  if(ns){
-    if(/\btoday\b/i.test(ns) && lead.nextStepUpdatedAt && localTodayStr(new Date(lead.nextStepUpdatedAt))===tISO) return 'Next Step is due today';
-    try {
-      if(extractDatesFromText(ns, {today, sameDayIsToday:true}).some(r => r.dateISO===tISO)) return 'Next Step is due today';
-    } catch(e) {}
+  if(['Closed','Nurture'].includes(lead.stage)) {
+    // still honour an explicit task scheduled for today
+    const st0 = (lead.scheduledTasks||[]).find(t => t && String(t.dueDate||'').slice(0,10)===tISO && !_TASK_CLOSED.includes(String(t.status||'').toLowerCase()) && t.status!=='pending');
+    return st0 ? {kind:'today', days:0, dateISO:tISO, text:'Scheduled for today: '+(st0.label||st0.type||'follow-up')} : null;
+  }
+  const openAll = (lead.scheduledTasks||[]).filter(t => t && t.dueDate && !_TASK_CLOSED.includes(String(t.status||'').toLowerCase()) && t.source!=='agent_dismiss');
+  const open = openAll.filter(t => t.status!=='pending'); // AI-suggested, unconfirmed tasks never make a lead "overdue"
+  const st = openAll.find(t => String(t.dueDate).slice(0,10)===tISO);
+  if(st) return {kind:'today', days:0, dateISO:tISO, text:'Scheduled for today: '+(st.label||st.type||'follow-up')};
+  const fu = leadFollowUpInfo(lead, tISO);
+  if(fu && fu.dateISO===tISO) return {kind:'today', days:0, dateISO:tISO, text:'Follow-up date is today'};
+  const ns = resolveLeadDates(lead, today).filter(r => r.field==='nextStep' && r.dateISO && r.kind!=='past-event');
+  if(ns.some(r => r.dateISO===tISO)) return {kind:'today', days:0, dateISO:tISO, text:'Next Step is due today'};
+  // Overdue (within 45 days): the agent's Next Step date, or a follow-up date, has passed with nothing newer planned.
+  const nothingAhead = !(fu && !fu.past) && !ns.some(r => r.dateISO > tISO);
+  if(nothingAhead){
+    const lastContactISO = lead.lastContact ? String(lead.lastContact).slice(0,10) : null;
+    const cands = [];
+    ns.filter(r => r.dateISO < tISO).forEach(r => cands.push({dateISO:r.dateISO, what:'Next Step "'+String(lead.nextStep||'').trim().slice(0,70)+'"'}));
+    if(fu && fu.past) cands.push({dateISO:fu.dateISO, what:'Follow-up date'});
+    open.filter(t => String(t.dueDate).slice(0,10) < tISO && /^(follow[- ]?up|call|text|email)$/i.test(String(t.type||''))).forEach(t => cands.push({dateISO:String(t.dueDate).slice(0,10), what:(t.label||t.type)}));
+    const c = cands.filter(x => daysBetweenLocal(x.dateISO, tISO) <= 45 && (!lastContactISO || lastContactISO < x.dateISO)).sort((a,b)=>b.dateISO.localeCompare(a.dateISO))[0];
+    if(c){
+      const days = daysBetweenLocal(c.dateISO, tISO);
+      return {kind:'overdue', days, dateISO:c.dateISO, text: c.what+' was due '+fmtDowDate(c.dateISO)+' — overdue by '+days+' day'+(days===1?'':'s')};
+    }
   }
   return null;
+}
+// AG-089 (kept API): short reason when due TODAY, else null.
+function leadDueTodayReason(lead, todayDate){
+  const d = leadDueInfo(lead, todayDate);
+  return d && d.kind==='today' ? d.text : null;
+}
+
+// Contact history in one place: last contact, never contacted, gone quiet, earlier conversation.
+const _GONE_QUIET_RE = /\b(stopped (?:replying|responding|answering|returning)|went (?:quiet|dark|silent|cold)|gone (?:quiet|dark|silent|cold)|ghost(?:ed|ing)?|not (?:replying|responding)|no (?:reply|response|answer) (?:since|yet|for)|unresponsive|(?:has ?n[o']t|hasnt|never) (?:replied|responded|answered|gotten back))\b/i;
+const _HAD_CONVO_RE = /\b(asked|spoke|talked|met|chatted|replied|told me|said|we discussed|toured|showed|called me|texted me|emailed me|inquired|reached out)\b/i;
+function leadContactInfo(lead, comms, todayISO){
+  const t = todayISO || localTodayStr(new Date());
+  const c = comms || [];
+  const dates = [];
+  if(lead && lead.lastContact) dates.push(String(lead.lastContact).slice(0,10));
+  c.forEach(x => { const d = x.createdAt || x.sentAt; if(d) { const dd = new Date(d); if(!isNaN(dd)) dates.push(localTodayStr(dd)); } });
+  const last = dates.sort().slice(-1)[0] || null;
+  const inbound = c.filter(x => x.direction==='inbound' || x.status==='replied');
+  const outbound = c.filter(x => x.direction==='outbound' && x.status!=='draft' && x.status!=='manual_note');
+  const lastIn = inbound.map(x => x.createdAt||x.sentAt).filter(Boolean).sort().slice(-1)[0] || null;
+  const unanswered = outbound.filter(x => !lastIn || String(x.createdAt||x.sentAt||'') > String(lastIn)).length;
+  const notes = String((lead && lead.notes)||'');
+  const goneQuiet = _GONE_QUIET_RE.test(notes) || unanswered >= 2;
+  const hadConversation = !!last || inbound.length>0 || _HAD_CONVO_RE.test(notes) || _GONE_QUIET_RE.test(notes);
+  return {lastISO: last, neverContacted: !last && !c.length, goneQuiet, hadConversation, unanswered, inboundCount: inbound.length, outboundCount: outbound.length};
+}
+// Timeline wording to quote exactly (AG-104: "before February 2027" must not become "a February 2027 target").
+function leadTimelineQuotes(lead){
+  const notes = String((lead && lead.notes)||'') + ' ' + String((lead && lead.nextStep)||'');
+  const re = /\b(?:before|by|until|no later than|after|in early|in late|early|late|mid|end of|by the end of|sometime in|around)\s+(?:the\s+)?(?:end of\s+)?(?:January|February|March|April|May|June|July|August|September|October|November|December|spring|summer|fall|autumn|winter|the new year|next year|the holidays)(?:\s+\d{4})?/gi;
+  return Array.from(new Set((notes.match(re)||[]).map(x => x.trim())));
+}
+const _ADVANCED_STAGES_RE = /^(spoke with lead|showing homes|showing rentals|touring properties|listing appointment|rental evaluation|searching deals|application submitted|buyer rep signed|listing agreement signed|active listing|active rental listing|under contract|lease signed|closed|nurture)$/i;
+function leadIsAdvancedStage(lead){ return !!(lead && _ADVANCED_STAGES_RE.test(String(lead.stage||'').trim())); }
+// AG-098: a lead with a planned follow-up date in the future (and nothing due/overdue, not in an active
+// deal stage, no reply from them) waits for that date instead of showing as "first contact today".
+// Returns the follow-up info when the lead should wait, else null.
+function leadFollowUpHold(lead, todayDate, comms){
+  try {
+    const d = todayDate || new Date();
+    const fu = leadFollowUpInfo(lead, localTodayStr(d));
+    if(!fu || fu.past || fu.dateISO === localTodayStr(d)) return null;
+    if(leadIsAdvancedStage(lead) || leadDueInfo(lead, d)) return null;
+    if((comms||[]).some(c => c && (c.direction==='inbound' || c.direction==='in'))) return null;
+    return fu;
+  } catch(e) { return null; }
+}
+
+// Referral line (AG-091), now aware of contact history (AG-095): a referral opener only fits a
+// first contact; with no named referrer or relation, never claim "a past client/contact" sent them.
+function referralPromptLine(lead, contact){
+  const r = leadReferralInfo(lead);
+  if(!r.isReferral) return 'LEAD SOURCE: '+(lead && lead.source ? lead.source : 'unknown')+' (not a referral — never say anyone referred them or passed along their name).';
+  const who = r.referrer ? 'referred by '+r.referrer+' (you may mention '+r.referrer+' by name)' : ('referrer not named'+(r.relation ? ' (notes say: '+r.relation+')' : ' and no relation given')+'. Do NOT invent a referrer, and do NOT say "a past client" or "a past contact" sent them'+(r.relation ? ' unless that matches the notes' : ''));
+  if(contact && contact.hadConversation) return 'LEAD SOURCE: REFERRAL — '+who+'. You have ALREADY been in touch with this lead (see contact history), so do NOT open with a referral line or "passed along your name" — pick up where things left off.';
+  return 'LEAD SOURCE: REFERRAL — '+who+'.'+
+    ' Use referral wording (e.g. "'+(r.referrer ? r.referrer+' mentioned you' : (r.relation ? 'a '+r.relation.replace(/s$/,'')+' of mine passed along your name' : 'your name was passed along to me'))+'…"). Never write inbound wording like "glad you reached out", "thanks for reaching out", "thanks for your inquiry" — they did not contact the agent first.';
+}
+
+// ── AI fix 1: STRUCTURED FACTS — a labeled list built only from data the app already stores ──
+// Returns {text, basedOn[], allowedDates:Set<iso>, meetingDates:Set<iso>, timelines[], referral, contact, stage, firstName}
+function buildLeadFacts(lead, transactions, comms, todayDate){
+  const today = todayDate ? new Date(todayDate) : new Date(); today.setHours(0,0,0,0);
+  const tISO = localTodayStr(today);
+  const txs = (transactions||[]).filter(tx => tx && lead && tx.lead_id===lead.id);
+  const contact = leadContactInfo(lead, comms, tISO);
+  const ref = leadReferralInfo(lead);
+  const dates = resolveLeadDates(lead, today);
+  const fu = leadFollowUpInfo(lead, tISO);
+  const due = leadDueInfo(lead, today);
+  const allowed = new Set([tISO, agAddDays(tISO,1)]);
+  const meetingDates = new Set();
+  const basedOn = ['stage'];
+  const L = [];
+  L.push('- Today: '+fmtDowDate(tISO, {year:true}));
+  L.push('- Name: '+lead.name+' (greet as '+leadGreetingName(lead)+') | Type: '+lead.type+' | Stage: '+lead.stage);
+  L.push('- '+referralPromptLine(lead, contact));
+  if(ref.isReferral || lead.source) basedOn.push('source');
+  // contact history
+  let ch;
+  if(contact.neverContacted && !contact.hadConversation) ch = 'never contacted (no last-contact date, nothing logged)';
+  else {
+    const bits = [];
+    if(contact.lastISO){ bits.push('last contact '+agDateWithRel(contact.lastISO, tISO)); allowed.add(contact.lastISO); }
+    else bits.push('no last-contact date logged, but the notes show earlier conversation');
+    if(contact.outboundCount) bits.push(contact.outboundCount+' outreach logged'+(contact.inboundCount ? ', '+contact.inboundCount+' repl'+(contact.inboundCount===1?'y':'ies') : ', no reply logged'));
+    if(contact.goneQuiet) bits.push('GONE QUIET — the lead stopped replying; write a low-pressure re-engagement, not a first contact');
+    ch = bits.join('; ');
+  }
+  L.push('- Contact history: '+ch);
+  basedOn.push('contact history');
+  if(String(lead.nextStep||'').trim()){
+    const nsd = dates.filter(r => r.field==='nextStep');
+    const d0 = nsd.find(r => r.dateISO) || nsd[0];
+    let when = 'no date';
+    if(d0 && d0.ambiguous) when = agAmbiguousFactLine(d0.phrase, d0.choices)+' — do not pick one date';
+    else if(d0 && d0.dateISO){ allowed.add(d0.dateISO); const od = agOverdueLabel(d0.dateISO, tISO); when = 'due '+agDateWithRel(d0.dateISO, tISO)+(od && od!=='Due today' ? ' — OVERDUE ('+od.toLowerCase()+')' : (od==='Due today' ? ' — DUE TODAY' : '')); }
+    else if(d0) when = 'date unknown ("'+d0.phrase+'" was written on an earlier day)';
+    L.push('- Next step (agent set): "'+String(lead.nextStep).trim()+'" — '+when);
+    basedOn.push('next step');
+  }
+  if(fu){ allowed.add(fu.dateISO); L.push('- Follow-up date (agent chose it): '+agDateWithRel(fu.dateISO, tISO)+(fu.past ? ' — PASSED' : ' — planned; the agent intends to reach out then')); basedOn.push('follow-up date'); }
+  if(due && due.kind==='overdue') L.push('- OVERDUE: '+due.text);
+  // lease / contract / meetings / other dates from notes
+  const groups = {lease:[], contract:[], meeting:[], 'past-event':[], other:[]};
+  dates.filter(r => r.field==='notes' || (r.field==='nextStep' && r.kind!=='next-step')).forEach(r => {
+    const g = groups[r.kind] ? r.kind : 'other';
+    if(r.ambiguous){ groups[g].push(r.label+': '+agAmbiguousFactLine(r.phrase, r.choices)+' — "'+r.sentence.slice(0,80)+'"'); return; }
+    if(!r.dateISO){ groups.other.push('"'+r.phrase+'" ('+r.sentence.slice(0,60)+') — written on an earlier day, actual date unknown: do not state a date'); return; }
+    allowed.add(r.dateISO);
+    if(g==='meeting') meetingDates.add(r.dateISO);
+    const written = r.relative && r.anchorISO && r.anchorISO!==tISO ? ' [notes said "'+r.phrase+'" on '+fmtDowDate(r.anchorISO)+']' : '';
+    const status = r.kind==='past-event' ? ' — already happened' : (r.past ? ' — PAST (date has passed; do not present it as upcoming)' : '');
+    groups[g].push(r.label+': '+agDateWithRel(r.dateISO, tISO)+written+status+' — "'+r.sentence.slice(0,80)+'"');
+  });
+  txs.forEach(tx => {
+    const isLease = tx.side==='tenant' || tx.side==='landlord';
+    [['Deposit Due', tx.deposit_due_date,'contract'],['Inspection Removal', tx.inspection_removal_date,'contract'],['Appraisal Removal', tx.appraisal_removal_date,'contract'],['Loan Removal', tx.loan_removal_date,'contract'],[isLease ? 'Lease Ends' : 'Close of Escrow', tx.close_date, isLease ? 'lease' : 'contract']].forEach(([lab, d, g]) => {
+      if(!d) return; const iso = String(d).slice(0,10); allowed.add(iso);
+      groups[g].push(lab+': '+agDateWithRel(iso, tISO)+(iso < tISO ? ' — PAST' : '')+' (transaction)');
+    });
+  });
+  if(groups.lease.length){ L.push('- Lease end: '+groups.lease.join('; ')); basedOn.push('lease end'); }
+  if(groups.contract.length){ L.push('- Contract deadlines: '+groups.contract.join('; ')); basedOn.push('contract deadlines'); }
+  if(groups.meeting.length){ L.push('- Meetings mentioned in notes: '+groups.meeting.join('; ')); }
+  if(groups['past-event'].length) L.push('- Past events: '+groups['past-event'].join('; '));
+  if(groups.other.length) L.push('- Other dates: '+groups.other.join('; '));
+  // calendar (appointments + tasks) — source of truth for meetings
+  try {
+    const items = buildCalendarItems([lead], txs).filter(it => it.source==='appointment' || it.source==='task');
+    const up = items.filter(it => it.date >= tISO).sort((a,b)=>a.date.localeCompare(b.date)).slice(0,5);
+    up.forEach(it => { allowed.add(it.date); if(it.source==='appointment') meetingDates.add(it.date); });
+    items.filter(it => it.date < tISO).forEach(it => allowed.add(it.date));
+    L.push('- On the calendar: '+(up.length ? up.map(it => (it.kindLabel||it.label||it.type)+' '+agDateWithRel(it.date, tISO)+(it.source==='appointment' ? ' (meeting)' : '')).join('; ') : 'no upcoming meetings or tasks')+'.');
+    if(up.length) basedOn.push('calendar');
+  } catch(e) {}
+  const tl = leadTimelineQuotes(lead);
+  if(tl.length) L.push('- Timeline wording (quote exactly, never reword as a "target"): '+tl.map(x => '"'+x+'"').join(', '));
+  if(String(lead.notes||'').trim()) basedOn.splice(1, 0, 'notes');
+  try { const pl = leadPlaceNames(lead, txs); if(pl.length) L.push('- Places (copy exactly): '+pl.join(', ')); } catch(e) {}
+  if(txs.length) basedOn.push('transaction');
+  const text = 'FACTS (computed by the app from this lead\'s record — the ONLY dates, people and appointments you may mention):\n'+L.join('\n');
+  const ambiguousDates = dates.filter(r => r.ambiguous).map(r => ({phrase: r.phrase, dateISOs: (r.choices||[]).map(c => c.dateISO || c), choices: r.choices, confirmQuestion: r.confirmQuestion}));
+  return {text, basedOn: Array.from(new Set(basedOn)), allowedDates: allowed, meetingDates, ambiguousDates, timelines: tl, referral: ref, contact, stage: lead.stage, advanced: leadIsAdvancedStage(lead), firstName: leadGreetingName(lead), leadId: lead.id, followUp: fu, due, todayISO: tISO};
+}
+// ── AG-100/101/102: whole-book date digest + call priority, computed in code for Ask AI ──
+function buildBookDigest(leads, transactions, commsMap, todayISO){
+  const t = todayISO || localTodayStr(new Date());
+  const tDate = agISOToDate(t);
+  const wk = agWeekRanges(t);
+  const real = (leads||[]).filter(l => !l.isDemo);
+  const book = real.length ? real : (leads||[]);
+  const items = []; const seen = new Set();
+  const add = (lead, iso, label, kind, extra) => {
+    if(!lead || !iso) return;
+    const key = lead.id+'|'+iso+'|'+(kind==='lease'||kind==='contract' ? label : kind);
+    if(seen.has(key)) return; seen.add(key);
+    items.push({lead, iso, label, kind, extra: extra||''});
+  };
+  let cal = [];
+  try { cal = buildCalendarItems(book, transactions||[]); } catch(e) {}
+  cal.forEach(it => {
+    if(!it.lead || (it.source==='task' && it.status==='pending')) return;
+    add(it.lead, String(it.date).slice(0,10), it.kindLabel || it.label, it.kind || it.source, it.source==='appointment' ? 'meeting on the calendar' : (it.fromText ? 'from '+(it.fromText==='notes'?'notes':'Next Step') : (it.source==='deadline' ? 'transaction' : 'scheduled task')));
+  });
+  const unconfirmed = [];
+  book.forEach(l => {
+    if(['Closed'].includes(l.stage)) return;
+    resolveLeadDates(l, tDate).forEach(r => {
+      if(r.kind==='past-event' || r.kind==='next-step' || r.kind==='other') return;
+      if(r.ambiguous){ unconfirmed.push(l.name+': "'+r.phrase+'"'+(r.anchorISO ? ' written '+fmtDowDate(r.anchorISO) : '')+' is '+agAmbiguousFactLine(r.phrase, r.choices)); return; }
+      if(!r.dateISO){ unconfirmed.push(l.name+': "'+r.phrase+'" ('+r.sentence.slice(0,60)+') — written on an earlier day, date unknown; ask the agent'); return; }
+      if(r.relative && r.past && daysBetweenLocal(r.dateISO, t) <= 45) unconfirmed.push(l.name+': '+r.label+' "'+r.phrase+'" written '+fmtDowDate(r.anchorISO)+' = '+fmtDowDate(r.dateISO)+' (now past) — confirm whether it happened or was rescheduled');
+      add(l, r.dateISO, r.label, r.kind, r.relative ? 'notes said "'+r.phrase+'" on '+fmtDowDate(r.anchorISO) : 'from notes');
+    });
+  });
+  const line = (x) => fmtDowDate(x.iso, {todayISO:t})+' — '+x.lead.name+' — '+x.label+' ('+agRelWords(x.iso, t)+(x.extra ? '; '+x.extra : '')+')';
+  const sorted = items.slice().sort((a,b) => a.iso.localeCompare(b.iso));
+  const upcoming = sorted.filter(x => x.iso >= t && x.iso <= agAddDays(t, 21)).map(line);
+  const nextWeek = sorted.filter(x => x.iso >= wk.nextStart && x.iso <= wk.nextEnd).map(line);
+  const thisWeek = sorted.filter(x => x.iso >= t && x.iso <= wk.thisEnd).map(line);
+  const overdueDl = sorted.filter(x => x.iso < t && (x.kind==='contract' || x.kind==='lease') && daysBetweenLocal(x.iso, t) <= 45 && !['Closed','Nurture'].includes(x.lead.stage)).map(x => line(x)+' — OVERDUE by '+daysBetweenLocal(x.iso, t)+' days');
+  // call priority
+  const scores = {};
+  const bump = (l, pts, why) => { const s = scores[l.id] = scores[l.id] || {lead:l, score:0, why:[]}; if(pts > s.score) s.score = pts; s.why.push(why); };
+  sorted.forEach(x => {
+    if(['Closed','Nurture'].includes(x.lead.stage)) return;
+    const d = daysBetweenLocal(t, x.iso);
+    if((x.kind==='contract') && d < 0 && d >= -45) bump(x.lead, 100, x.label+' was '+fmtDowDate(x.iso)+' — overdue by '+(-d)+' days');
+    else if((x.kind==='contract' || x.kind==='lease') && d >= 0 && d <= 3) bump(x.lead, 95, x.label+' '+fmtDowDate(x.iso)+' ('+agRelWords(x.iso,t)+')');
+    else if(x.kind==='meeting' && d >= 0 && d <= 1) bump(x.lead, 90, x.label+' '+fmtDowDate(x.iso)+' ('+agRelWords(x.iso,t)+')');
+    else if(x.kind==='contract' && d >= 4 && d <= 10) bump(x.lead, 85, x.label+' '+fmtDowDate(x.iso)+' ('+agRelWords(x.iso,t)+')');
+    else if(x.kind==='lease' && d >= 4 && d <= 14) bump(x.lead, 70, 'lease ends '+fmtDowDate(x.iso)+' ('+agRelWords(x.iso,t)+')');
+    else if(x.kind==='lease' && d > 14 && d <= 45) bump(x.lead, 45, 'lease ends '+fmtDowDate(x.iso, {todayISO:t})+' ('+agRelWords(x.iso,t)+')');
+  });
+  book.forEach(l => {
+    if(['Closed','Nurture'].includes(l.stage)) return;
+    const du = leadDueInfo(l, tDate);
+    if(du && du.kind==='today') bump(l, 80, du.text);
+    if(du && du.kind==='overdue') bump(l, 78, du.text);
+    const c = leadContactInfo(l, (commsMap||{})[l.id]||[], t);
+    const fu = leadFollowUpInfo(l, t);
+    if(leadIsAdvancedStage(l) && c.lastISO && daysBetweenLocal(c.lastISO, t) >= 7) bump(l, 40, l.stage+', last contact '+agRelWords(c.lastISO, t));
+    if(!leadIsAdvancedStage(l) && c.neverContacted && !c.hadConversation && !(fu && !fu.past)) bump(l, 30, 'new, never contacted');
+    if(fu && !fu.past && fu.dateISO !== t && scores[l.id] && scores[l.id].score <= 45) { scores[l.id].score = 10; scores[l.id].why.push('follow-up planned '+fu.label); }
+    if(c.goneQuiet) bump(l, 20, 'gone quiet');
+  });
+  const callOrder = Object.values(scores).filter(s => s.score >= 30).sort((a,b) => b.score - a.score || a.lead.name.localeCompare(b.lead.name)).slice(0, 8)
+    .map((s, i) => (i+1)+'. '+s.lead.name+' — '+Array.from(new Set(s.why)).slice(0,3).join('; '));
+  return {upcoming, nextWeek, thisWeek, overdueDl, unconfirmed, callOrder, weeks: wk};
+}
+function todayCountsLine(){
+  try {
+    const c = window._AGNTAI_TODAY_COUNTS || JSON.parse(localStorage.getItem('agntai_today_counts')||'null');
+    if(c && c.date === localTodayStr(new Date())) return c;
+  } catch(e) {}
+  return null;
+}
+
+function basedOnLine(facts){ return facts && facts.basedOn && facts.basedOn.length ? 'Based on: '+facts.basedOn.join(', ') : ''; }
+
+// ── AI fix 3: grounding rules for every writer ──
+const AI_GROUNDING_RULES = `GROUNDING RULES (AG-093–104 — breaking these is worse than being vague):
+- Only mention people, dates, appointments or referrals that appear in the data below; if something is missing, leave it out.
+- Dates: copy each date and weekday exactly as FACTS writes it (e.g. "Mon, Nov 30"). Never work out a weekday or a year yourself. A PAST date is never "coming up". A date FACTS calls unknown is never stated. A date FACTS calls ambiguous must not be stated as decided — ask the client to confirm, naming both dates. Never invent an appointment, consult or meeting date.
+- Stage comes first: a lead at "Spoke With Lead" or any later stage (Showing, Listing Appointment, Under Contract, etc.) is NEVER a "first time / introduce yourself / first outreach" lead, even when no contact is logged. Under Contract = talk about the contract steps and the listed deadlines.
+- Gone quiet: if Contact history says GONE QUIET, acknowledge that time has passed and give a low-pressure reason to reconnect. Never write it as a first contact.
+- Referral: only say someone referred them or passed along their name if the LEAD SOURCE line allows it. Never invent a referrer or "a past client/contact".
+- Timeline: quote timeline words exactly (e.g. "before February" stays "before February"; never "a February 2027 target").
+- Overdue: if FACTS says OVERDUE, say plainly it was due on that date; don't present it as new.`;
+const AI_SHORT_RULES = `LENGTH (keep it short — less room for mistakes): text = 1–2 short sentences; email = 2–3 short paragraphs, under 120 words; call script = 5 short lines; Today task = one sentence, reason = one short sentence.`;
+
+// ── AI fix 4: VALIDATE the output against the lead's facts ──
+const _VAL_MON = {jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
+const _VAL_DOW = {sun:0,mon:1,tue:2,wed:3,thu:4,fri:5,sat:6};
+const _VAL_DATE_RE = /\b(?:(sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?)\.?,?\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4})\b)?/gi;
+const _VAL_REFERRAL_RE = /\b(passed (?:along|on) your (?:name|info|information|number)|referred you|gave me your (?:name|number|info)|mentioned you to me|recommended (?:you|me to you)|(?:past|former|previous) (?:client|contact|customer)s? (?:of mine )?(?:passed|mentioned|referred|recommended|suggested))\b/i;
+const _VAL_FIRST_TOUCH_RE = /\b(for the first time|introduce (?:yourself|myself)|first (?:outreach|contact|touch)|first time reaching out|haven'?t (?:had a chance to )?(?:connect|met|spoken)(?:ed)? yet)\b/i;
+const _VAL_APPT_RE = /\b(?:scheduled|booked|confirmed|set|planned)\s+(?:for|on)\s+((?:this |next )?(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*(?:,?\s+[a-z]{3,9}\.?\s+\d{1,2})?|[a-z]{3,9}\.?\s+\d{1,2})/gi;
+function _valDateISO(mo, day, yr, todayISO){
+  const t = agISOToDate(todayISO);
+  if(yr) return localTodayStr(new Date(yr, mo, day));
+  // no year: the closest one to today
+  const cands = [-1,0,1].map(k => new Date(t.getFullYear()+k, mo, day));
+  cands.sort((a,b) => Math.abs(a-t) - Math.abs(b-t));
+  return localTodayStr(cands[0]);
+}
+function validateAiText(text, facts, opts){
+  const issues = [];
+  if(!text || typeof text!=='string' || !facts) return issues;
+  const tISO = facts.todayISO || localTodayStr(new Date());
+  const seen = new Set();
+  let m; _VAL_DATE_RE.lastIndex = 0;
+  while((m = _VAL_DATE_RE.exec(text))){
+    const mo = _VAL_MON[m[2].toLowerCase().slice(0,3)]; const day = parseInt(m[3],10);
+    if(mo==null || day<1 || day>31) continue;
+    const iso = _valDateISO(mo, day, m[4] ? parseInt(m[4],10) : null, tISO);
+    const shown = fmtDowDate(iso);
+    if(m[1]){
+      const said = _VAL_DOW[m[1].toLowerCase().slice(0,3)];
+      if(said!=null && said !== agISOToDate(iso).getDay()){ const k='wd'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'weekday', detail: shown.replace(/^\w+, /,'')+' is a '+agWeekdayLong(iso)+', not '+_WEEKDAYS_LONG[said]}); } }
+    }
+    const ambHit = (facts.ambiguousDates||[]).some(a => (a.dateISOs||[]).includes(iso));
+    if(!facts.allowedDates.has(iso) && !ambHit){ const k='d'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'date', detail: shown+" isn't on this lead's record"}); } }
+  }
+  (facts.ambiguousDates||[]).forEach(a => {
+    const hits = (a.dateISOs||[]).filter(iso => {
+      const shown = fmtDowDate(iso);
+      const re = new RegExp(shown.replace(/, /g, ',?\\s+').replace(/\s+/g, '\\s+'), 'i');
+      // also bare "Dec 11" / "December 11"
+      const s = String(iso).slice(0,10); const [y,m,d] = s.split('-').map(Number);
+      const mon = ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
+      const monRe = new RegExp('\\b(?:'+mon+'|'+mon.slice(0,3)+')\\.?\\s+'+d+'\\b', 'i');
+      return re.test(text) || monRe.test(text);
+    });
+    if(hits.length===1){
+      issues.push({type:'ambiguous', detail: agAmbiguousFactLine(a.phrase, a.choices)+' — the draft picks only one'});
+    }
+  });
+  _VAL_APPT_RE.lastIndex = 0;
+  while((m = _VAL_APPT_RE.exec(text))){
+    const phrase = m[1];
+    const dm = phrase.match(/([a-z]{3,9})\.?\s+(\d{1,2})/i);
+    let iso = null;
+    if(dm && _VAL_MON[dm[1].toLowerCase().slice(0,3)]!=null) iso = _valDateISO(_VAL_MON[dm[1].toLowerCase().slice(0,3)], parseInt(dm[2],10), null, tISO);
+    else { const wm = phrase.match(/(this |next )?(sun|mon|tue|wed|thu|fri|sat)/i); if(wm) iso = localTodayStr(_weekdayDate(agISOToDate(tISO), _VAL_DOW[wm[2].toLowerCase()], (wm[1]||'').trim())); }
+    if(iso && !facts.meetingDates.has(iso) && !facts.allowedDates.has(iso)) { const k='a'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'appointment', detail:'"'+m[0].trim()+'" — no such appointment on the record'}); } }
+  }
+  const ref = facts.referral || {};
+  const refOk = ref.isReferral && !(facts.contact && facts.contact.hadConversation);
+  if(_VAL_REFERRAL_RE.test(text)){
+    const pastClientClaim = /\b(?:past|former|previous) (?:client|contact|customer)/i.test(text) && !(ref.relation && /client|customer/.test(ref.relation));
+    if(!refOk) issues.push({type:'referral', detail: ref.isReferral ? 'mentions a referral although you have already been in touch' : 'mentions a referral, but this lead is not a referral'});
+    else if(pastClientClaim && !ref.referrer) issues.push({type:'referral', detail:'says "a past client/contact" referred them — the record names no one'});
+  }
+  if((facts.advanced || (facts.contact && facts.contact.hadConversation)) && _VAL_FIRST_TOUCH_RE.test(text))
+    issues.push({type:'stage', detail:'reads as a first contact, but '+(facts.advanced ? 'the stage is '+facts.stage : 'you have already been in touch')});
+  (facts.timelines||[]).forEach(q => {
+    const mm = q.match(/^(before|by|until|no later than)\s+(?:the\s+)?(?:end of\s+)?([A-Za-z]+)/i);
+    if(!mm) return;
+    const month = mm[2];
+    const re = new RegExp('(^|[^a-z])(?:a |the |your )?'+month+'(?:\\s+\\d{4})?\\s+(target|goal|deadline|timeline|move-in|timeframe)', 'i');
+    if(re.test(text) || (new RegExp('\\b(target|goal|aim)\\w*\\s+(?:of\\s+|for\\s+|is\\s+)?'+month,'i')).test(text)) issues.push({type:'timeline', detail:'changes "'+q+'" into a '+month+' target'});
+  });
+  // names of OTHER leads in the agent's book (cross-lead leak / invented person)
+  try {
+    const mine = String((opts && opts.leadName) || '').toLowerCase().split(/\s+/);
+    const others = (window._AGNTAI_LEAD_NAMES||[]).filter(n => n && n.toLowerCase() !== String((opts && opts.leadName)||'').toLowerCase());
+    const firstNames = new Set();
+    others.forEach(n => { const f = n.split(/\s+/)[0]; if(f && f.length>=3 && !mine.includes(f.toLowerCase()) && /^[A-Z][a-z]+$/.test(f)) firstNames.add(f); });
+    const agent = String((window._AGENT && (window._AGENT.profileName||window._AGENT.name))||'').split(/\s+/).map(x=>x.toLowerCase());
+    const placeWords = new Set(_PLACE_GAZ.join(' ').toLowerCase().split(/\s+/));
+    const COMMON = /^(Hope|Will|May|June|April|August|Grace|Faith|Joy|Mark|Bill|Rose|Dawn|Hunter|Chase|Summer|Autumn|Holly|Dot|Pat|Sunny|Rich|Victor|Sky)$/;
+    firstNames.forEach(f => {
+      if(agent.includes(f.toLowerCase()) || placeWords.has(f.toLowerCase()) || COMMON.test(f)) return;
+      if(new RegExp('\\b'+f+'\\b').test(text) && !new RegExp('\\b'+f+'\\b','i').test(String((opts && opts.sourceText)||''))) issues.push({type:'name', detail:'mentions "'+f+'", who is another lead / not in this lead\'s data'});
+    });
+  } catch(e) {}
+  return issues;
+}
+function validateAiFields(obj, fields, facts, opts){
+  const all = [];
+  (fields||[]).forEach(k => { if(typeof obj[k]==='string') validateAiText(obj[k], facts, opts).forEach(i => { if(!all.some(x => x.detail===i.detail)) all.push(i); }); });
+  return all;
+}
+function factFixNote(issues){
+  return issues.length ? '\n\nYOUR PREVIOUS ANSWER HAD THESE PROBLEMS — FIX THEM (use only FACTS):\n'+issues.map(i => '- '+i.detail).join('\n') : '';
 }
 
 // AG-091: referral detection + the referrer's name only when the data gives one.
@@ -1740,12 +2396,6 @@ function leadReferralInfo(lead){
   const r = notes.match(/\breferred by (?:a |an |my |our )?((?:past|former|previous|current|old) clients?|(?:a )?(?:friend|neighbou?r|coworker|co-worker|family member|relative|colleague|lender|agent)s?)\b/i);
   if(r) relation = r[1].toLowerCase();
   return {isReferral, referrer, relation};
-}
-function referralPromptLine(lead){
-  const r = leadReferralInfo(lead);
-  if(!r.isReferral) return 'LEAD SOURCE: '+(lead && lead.source ? lead.source : 'unknown')+'.';
-  return 'LEAD SOURCE: REFERRAL — '+(r.referrer ? 'referred by '+r.referrer+' (you may mention '+r.referrer+' by name).' : 'referrer not named'+(r.relation ? ' (notes say: '+r.relation+')' : '')+'. Do NOT invent a referrer name.')+
-    ' Use referral wording (e.g. "'+(r.referrer ? r.referrer+' mentioned you' : (r.relation ? 'a '+r.relation.replace(/s$/,'')+' of mine passed along your name' : 'I was given your name'))+'…"). Never write inbound wording like "glad you reached out", "thanks for reaching out", "thanks for your inquiry" — they did not contact the agent first.';
 }
 const _INBOUND_PHRASE_RE = /\b(glad you reached out|thanks? (?:you )?for reaching out|thanks? (?:you )?for (?:your )?(?:inquiry|getting in touch|contacting me)|(?:great|nice) to hear from you)\b/i;
 
@@ -1837,7 +2487,7 @@ function classifyLeadSchedule(lead, transactions, todayStr){
   const txs = (transactions||[]).filter(tx => tx && lead && tx.lead_id === lead.id);
   const items = (typeof buildCalendarItems === 'function') ? buildCalendarItems(lead?[lead]:[], txs) : [];
   const labelOf = (it) => {
-    const when = fmtDowDate(it.date) + ', ' + String(it.date).slice(0,4) + (it.time ? ' at '+it.time : '');
+    const when = fmtDowDate(it.date, {year:true}) + (it.time ? ' at '+it.time : '');
     const rel = relativeDayLabel(it.date, today); // AG-090: this Tuesday, in 4 days
     const kind = it.source==='appointment' ? 'meeting' : it.source==='task' ? 'task' : (it.isLease ? 'lease end' : (it.source==='deadline' ? 'deadline' : it.source||'event'));
     return (it.label || it.type || 'Event')+' on '+when+' ('+rel+', '+kind+')'+(it.notes && it.notes!==it.label ? ' — '+String(it.notes).slice(0,80) : '');
@@ -1928,7 +2578,13 @@ function detectAndNotify(leadId, leadName, text, sourceLabel) {
     const dismissedRaw = localStorage.getItem('agntai_date_dismissed') || '{}';
     let dismissed = {};
     try { dismissed = JSON.parse(dismissedRaw)||{}; } catch(e){}
-    const fresh = matches.filter(m => !isLeadDateDismissed(leadId, m.dateISO));
+    const fresh = matches.filter(m => {
+      if(m.ambiguous){
+        const k = leadId + '|ambiguous|' + String(m.phrase||'').toLowerCase().trim();
+        return !dismissed[k] && !dismissed[leadId + '|ambiguous'];
+      }
+      return !isLeadDateDismissed(leadId, m.dateISO);
+    });
     if(!fresh.length) { console.log('[DateDetect] all matches previously dismissed — skipping popup'); return; }
     console.log('[DateDetect] dispatching popup with', fresh.length, 'match(es)');
     window.dispatchEvent(new CustomEvent('date-detected', {
@@ -2292,8 +2948,8 @@ function _triageHash(lead, comms, transactions) {
     latestComm ? (latestComm.id||'') : '',
     latestComm ? (latestComm.status||'') : '',
     tx ? [tx.status, tx.deposit_due_date, tx.inspection_removal_date, tx.appraisal_removal_date, tx.loan_removal_date, tx.close_date].join('|') : '',
-    // AG-089/090: re-decide when a relative date in the Next Step/notes now resolves differently (e.g. "Friday" became today)
-    (() => { try { const t=new Date(); return [lead.nextStep, lead.notes].map((x,i)=>extractDatesFromText(x||'',{today:t, sameDayIsToday:i===0}).map(r=>r.dateISO).join(',')).join('/') + (leadDueTodayReason(lead, t) ? '|DUE' : ''); } catch(e) { return ''; } })(),
+    // AG-089/090/097/098: re-decide when a date resolves differently, a lead becomes due/overdue, or a follow-up date changes
+    (() => { try { const t=new Date(); const du=leadDueInfo(lead, t); const fu=leadFollowUpInfo(lead, localTodayStr(t)); return 'v2|'+resolveLeadDates(lead, t).map(r=>(r.dateISO||'?')+(r.past?'p':'')).join(',') + (du ? '|'+du.kind+du.dateISO : '') + (fu ? '|fu'+fu.dateISO : ''); } catch(e) { return ''; } })(),
     lead.source||'',
   ];
   // Lightweight string hash (FNV-1a). Not crypto — just stable + compact.
@@ -2363,19 +3019,17 @@ function _triageBuildLeadCard(lead, comms, transactions, today) {
   const notes = (lead.notes||'').trim();
   const trimmedNotes = notes.length > 240 ? notes.slice(0, 237)+'...' : notes;
 
-  // AG-089/090: resolved absolute dates for every date phrase; flag a Next Step due today.
-  const _resolved = resolvedLeadDateLines(lead, today);
-  const _dueWhy = leadDueTodayReason(lead, today);
-  const _sched = (() => { try { const c = classifyLeadSchedule(lead, transactions, localTodayStr(today)); return [...c.upcomingMeetings, ...c.upcomingOther].slice(0,4); } catch(e) { return []; } })();
+  // AG-093–104: one structured FACTS list (dates worked out in code, contact history, follow-up, stage).
+  const _facts = buildLeadFacts(lead, transactions, comms, today);
+  const _due = _facts.due;
   return [
     `─── LEAD [id:${lead.id}] ${lead.name} ───`,
     `${lead.type} | Stage: ${lead.stage} | Last contact: ${lastContactStr}`,
-    referralPromptLine(lead),
     trimmedNotes ? `Notes: ${trimmedNotes}` : null,
-    (lead.nextStep||'').trim() ? `Next step (agent set): ${lead.nextStep.trim()}` : null,
-    _resolved.length ? `Dates resolved (today is ${fmtDowDate(localTodayStr(today))}): ${_resolved.join('; ')}` : null,
-    _sched.length ? `Upcoming on calendar: ${_sched.join('; ')}` : null,
-    _dueWhy ? `DUE TODAY: ${_dueWhy} — decision must be "action" for today.` : null,
+    _facts.text,
+    (_due && _due.kind==='today') ? `DUE TODAY: ${_due.text} — decision must be "action" for today.` : null,
+    (_due && _due.kind==='overdue') ? `OVERDUE: ${_due.text} — decision must be "action"; say it is overdue (copy the date).` : null,
+    (_facts.followUp && !_facts.followUp.past && !_due) ? `FOLLOW-UP PLANNED: the agent set ${_facts.followUp.label} (${_facts.followUp.rel}) as the follow-up date — do not plan a first outreach before it unless a deadline within 3 days or an unanswered reply needs it (then "skip" with reason "Follow-up planned for ${_facts.followUp.label}").` : null,
     txLine || null,
     `Comms (most recent ${c.length}):`,
     commLines.length ? commLines.join('\n') : '  (none)',
@@ -2406,13 +3060,17 @@ When to use each decision:
 ACTION when:
   • Lead replied to the agent and the ball is in the agent's court — respond today.
   • Transaction deadline within 3 days — surface it.
-  • Fresh new lead never contacted (last contact: "never") — first outreach today, warm and brief.
+  • Fresh new lead never contacted (last contact: "never") — first outreach today, warm and brief. ONLY when the stage is New/Contacted, no FOLLOW-UP PLANNED date is set, and the notes don't show an earlier conversation (AG-096/098).
+  • The lead card says "OVERDUE" (the agent's Next Step / follow-up date has passed) — ALWAYS action, priority "critical"; say it is overdue by N days, copying the date (AG-097).
   • Lead's note explicitly says "do X today" or similar.
   • Past outbound was marked "No Answer" and 2+ days have passed — follow-up with new angle.
 
   • The lead card says "DUE TODAY" (the agent's Next Step or a scheduled follow-up is today) — ALWAYS action, never skip (AG-089).
 
+STAGE COMES FIRST (AG-096): a lead at "Spoke With Lead" or any later stage (Showing, Listing Appointment, Under Contract, Lease Signed…) is NEVER a first-touch / "introduce yourself" / "reach out for the first time" lead, even if no contact is logged. Under Contract → focus on the contract deadlines listed (e.g. "Confirm the inspection is booked before Tue, Dec 8"). Use the stage's wording, not the never-contacted rule.
+
 SKIP when:
+  • A FOLLOW-UP PLANNED date is in the future and nothing urgent applies — reason: "Follow-up planned for <that date>" (AG-098).
   • Notes or timeline say "call Tuesday at 4pm" and today is not Tuesday — wait. Check the "Dates resolved" line: if it says a weekday is TODAY, it is today.
   • Agent very recently sent something (< 2 days) and it's normal to wait.
   • Lead is Nurture or Closed unless a real trigger applies.
@@ -2459,9 +3117,13 @@ Return ONLY the JSON array. No prose, no markdown, no \`\`\`json fences.
 
 ${AI_FACT_RULES}
 
+${AI_GROUNDING_RULES}
+
 ${AI_DATE_WORDING_RULES}
 
 ${AI_REFERRAL_RULES}
+
+${AI_SHORT_RULES}
 
 ${AI_SIGNATURE_RULES()}
 
@@ -2470,9 +3132,9 @@ PRIVACY: Leads are batched together only for efficiency. Each lead's decision an
 
 // Run triage on a batch of leads. Returns array of decisions (or empty on error).
 // Batches kept to ~10 leads so each lead gets enough room in the AI's reasoning.
-async function _triageBatch(leads, commsByLead, transactions, today, agentName) {
+async function _triageBatch(leads, commsByLead, transactions, today, agentName, fixNotes) {
   if(!leads.length) return [];
-  const cards = leads.map(l => _triageBuildLeadCard(l, commsByLead[l.id]||[], transactions, today)).join('\n\n');
+  const cards = leads.map(l => _triageBuildLeadCard(l, commsByLead[l.id]||[], transactions, today) + ((fixNotes && fixNotes[l.id]) ? factFixNote(fixNotes[l.id]) : '')).join('\n\n');
   const system = _triageSystemPrompt(agentName, today);
   const userMsg = `Today's leads to evaluate (${leads.length} leads):\n\n${cards}\n\nReturn the JSON array now. One object per lead, in the same order.`;
 
@@ -2607,10 +3269,50 @@ async function runDailyTriage(leads, transactions, opts={}) {
     }))
   );
 
+  // AG-093–104 fix 4: check every fresh decision against the lead's FACTS (dates, weekdays,
+  // names, referral, stage, timeline). Mismatch → re-ask once for just those leads; still wrong → flag.
+  let fresh = batchResults.flat().filter(Boolean);
+  const _TRIAGE_FIELDS = ['task','reason','draftText','subject','confirmQuestion','followUpDraft'];
+  const _factsById = {};
+  const _check = (dec) => {
+    const lead = leadsToTriage.find(l => l.id === dec.leadId);
+    if(!lead) return [];
+    const f = _factsById[lead.id] = _factsById[lead.id] || buildLeadFacts(lead, transactions, commsByLead[lead.id]||[], today);
+    return validateAiFields(dec, _TRIAGE_FIELDS, f, {leadName: lead.name, sourceText: (lead.notes||'')+' '+(lead.nextStep||'')});
+  };
+  try {
+    const bad = {};
+    fresh.forEach(dec => { const iss = _check(dec); if(iss.length) bad[dec.leadId] = iss; });
+    const badLeads = leadsToTriage.filter(l => bad[l.id]);
+    if(badLeads.length){
+      console.warn('[AG-093–104] triage facts check failed, re-asking once for', badLeads.map(l=>l.name), bad);
+      const redo = (await Promise.all(Array.from({length: Math.ceil(badLeads.length/BATCH_SIZE)}, (_,i) => _triageBatch(badLeads.slice(i*BATCH_SIZE,(i+1)*BATCH_SIZE), commsByLead, transactions, today, agentName, bad)))).flat().filter(Boolean);
+      fresh = fresh.map(dec => {
+        if(!bad[dec.leadId]) return dec;
+        const r = redo.find(x => x && x.leadId === dec.leadId);
+        const iss2 = r ? _check(r) : bad[dec.leadId];
+        const pick = (r && iss2.length <= bad[dec.leadId].length) ? r : dec;
+        const left = pick === r ? iss2 : bad[dec.leadId];
+        return left.length ? {...pick, _factWarnings: left.map(i => i.detail)} : pick;
+      });
+    }
+  } catch(e) { console.warn('[AG-093–104] triage facts check error', e); }
+  // AG-098: a never-contacted lead with a planned follow-up date isn't "first outreach due today".
+  fresh = fresh.map(dec => {
+    try {
+      const lead = leadsToTriage.find(l => l.id === dec.leadId);
+      const f = lead && (_factsById[lead.id] || buildLeadFacts(lead, transactions, commsByLead[lead.id]||[], today));
+      if(lead && f && dec.decision==='action' && f.followUp && !f.followUp.past && !f.due && !f.advanced && !(f.contact && f.contact.inboundCount)
+        && dec.priority!=='critical' && dec.priority!=='urgent')
+        return {...dec, decision:'skip', reason:'Follow-up planned for '+f.followUp.label+' ('+f.followUp.rel+').', _followUpHold: true};
+    } catch(e) {}
+    return dec;
+  });
+
   // Merge fresh AI decisions (stamped with their hash + timestamp) into the reused set.
   const byLeadId = {...reusedDecisions};
   const decidedAt = new Date().toISOString();
-  batchResults.flat().forEach(decision => {
+  fresh.forEach(decision => {
     if(!decision || !decision.leadId) return;
     const lead = leadsToTriage.find(l => l.id === decision.leadId);
     // AG-088/091: fix look-alike place names in the stored decision itself
@@ -3871,6 +4573,8 @@ LEAD:
 TRANSACTION (use this to set urgency — if a deadline is overdue or due today, that MUST drive the next step):
 - ${ctx.txContext}
 
+${(()=>{ try { return buildLeadFacts(lead, transaction ? [transaction] : [], commHistory, new Date()).text + '\n\n' + AI_GROUNDING_RULES; } catch(e){ return ''; } })()}
+
 ${protocolSection}
 
 ${ctx.prevAiGuide ? 'TRANSACTION GUIDE SAYS: '+ctx.prevAiGuide+' — align your next step with this.' : ''}
@@ -3926,7 +4630,8 @@ const AI_FACT_RULES = `FACT RULES (critical — breaking these is worse than bei
 - NEVER leave a bracketed instruction or placeholder in the output (e.g. "[reflect back their criteria]", "[address]"). Fill it from the data (criteria, budget, area, homes toured/shared by address) or rewrite the sentence without it (AG-056).
 - Write plain, natural sentences. No redundant phrasing like "confirm your deposit is confirmed". If a deadline is overdue, say so clearly and ask for the specific thing needed (e.g. "Your deposit was due on <that date> — can you send the receipt today?", using the real date from the data) (AG-059).`;
 const AI_REFERRAL_RULES = `REFERRAL RULES (AG-091):
-- If the LEAD SOURCE line says REFERRAL, the client did NOT contact the agent first. Open with the referral (e.g. "<referrer> passed along your name" or, with no name, "a past client of mine mentioned you"). Never write "glad you reached out", "thanks for reaching out" or "thanks for your inquiry".
+- If the LEAD SOURCE line says REFERRAL, the client did NOT contact the agent first. On a FIRST contact, open with the referral (e.g. "<referrer> passed along your name"; with no name, follow the LEAD SOURCE line's wording — never "a past client" unless the notes say so). Never write "glad you reached out", "thanks for reaching out" or "thanks for your inquiry".
+- If the LEAD SOURCE line says you have ALREADY been in touch, do not use any referral opener (AG-095).
 - Mention the referrer by name ONLY if a name is given in the data. Never invent or guess a referrer's name.`;
 const AI_PRIVACY_RULES = `PRIVACY RULES (critical):
 - This request is about ONE client only. Never mention, compare to, or reveal details about any other client, lead, transaction or file.`;
@@ -3937,6 +4642,8 @@ async function generateAIContent(lead, task, transaction) {
   const agentSig = _sig.sig;
   const commHistory = await dbLoadCommunications(lead.id);
   const ctx = buildLeadContext(lead, transaction, commHistory);
+  // AG-093–104 fix 1: labeled FACTS (dates/weekdays/overdue computed in code) the AI copies from
+  const facts = buildLeadFacts(lead, transaction ? [transaction] : [], commHistory, new Date());
 
   const prompt = `You are an expert real estate agent assistant. Generate outreach for this lead. Be specific, warm, human. Reference their actual situation. Make sure your tone and urgency matches the transaction reality below — if there's a deadline pressure, reflect it.
 
@@ -3947,15 +4654,18 @@ ${AI_SIGNATURE_RULES()}
 
 ${AI_FACT_RULES}
 
+${AI_GROUNDING_RULES}
+
 ${AI_DATE_WORDING_RULES}
 
 ${AI_REFERRAL_RULES}
 
 ${AI_PRIVACY_RULES}
 
+${facts.text}
+
 LEAD:
 - Name: ${ctx.name} (use first name: ${ctx.firstName})
-- ${referralPromptLine(lead)}
 - Places named in this lead's data (copy exactly): ${leadPlaceNames(lead, transaction ? [transaction] : []).join(', ') || 'none'}
 - Type: ${ctx.type}
 - Stage: ${ctx.stage}
@@ -3979,23 +4689,24 @@ FULL CLIENT HISTORY (read carefully — reference specific details, never use ge
 TRANSACTION (let this shape the urgency and specifics of every message):
 - ${ctx.txContext}
 
-DATES (AG-079 — source of truth; a meeting dated before today is PAST, never "coming up"):
-${formatLeadScheduleForAI(lead, transaction ? [transaction] : [], null)}
-${resolvedDatesBlock(lead)}${leadDueTodayReason(lead) ? '\nDUE TODAY: '+leadDueTodayReason(lead)+' — say "today", not a later week.' : ''}
+DATES (AG-079 — source of truth; a meeting dated before today is PAST, never "coming up"; the FACTS above already resolve every date — copy them):
+${formatLeadScheduleForAI(lead, transaction ? [transaction] : [], null)}${facts.due && facts.due.kind==='today' ? '\nDUE TODAY: '+facts.due.text+' — say "today", not a later week.' : ''}${facts.due && facts.due.kind==='overdue' ? '\nOVERDUE: '+facts.due.text+' — acknowledge it plainly.' : ''}
 
 ${ctx.prevAiGuide ? 'CURRENT TRANSACTION STEP: '+ctx.prevAiGuide+' — reference this naturally if relevant.' : ''}
 
 STAGE-AWARE TONE (critical):
-- If stage is "New" with last contact "never" — this is a FIRST EVER contact. Warm, brief, never reference past silence. Open the door, don't re-engage.
+- Stage comes first (AG-096): "Spoke With Lead" or any later stage is never a first contact; Under Contract = the contract steps and the deadlines in FACTS.
+- If Contact history says GONE QUIET or the notes show an earlier conversation (AG-095) — this is a RE-ENGAGEMENT: acknowledge it's been a while, reference what they asked about, low pressure. Never a first contact, never a referral opener.
+- Only if stage is "New", Contact history is "never contacted" and the notes show no earlier conversation — this is a FIRST EVER contact. Warm, brief. Open the door, don't re-engage.
 - If stage is "Contacted" — agent has tried but no two-way conversation yet. Don't write as if they're cold or ghosting; this might just be "they haven't seen the message yet". Try a fresh angle or different channel.
 - If stage is "Spoke With Lead" or beyond — pick up the actual conversation; reference what was discussed.
 
 OUTPUT FORMAT — respond with ONLY this JSON, no other text:
 {
-  "text": "2-3 sentence SMS. Warm, casual, specific to their situation. Urgency should match transaction reality. End with agent signature on new line.",
-  "email_subject": "Short compelling subject line",
-  "email_body": "Professional but warm email. 3-4 short paragraphs. Reference their specific situation and transaction stage. Clear call to action. End with agent signature.",
-  "call_script": "Full phone script:\\nOPENER: [what to say first 5 seconds]\\nWHY I'M CALLING: [specific reason referencing their situation and transaction]\\nKEY QUESTION: [one powerful question to ask]\\nOBJECTION HANDLER: [if they say they're busy or not interested]\\nCLOSE: [how to end the call with a next step]"
+  "text": "1-2 short sentences SMS (AG-093–104: shorter = fewer mistakes). Warm, casual, specific to their situation. Urgency should match transaction reality.",
+  "email_subject": "Short subject line",
+  "email_body": "Warm, plain email: 2-3 short paragraphs, under 120 words. Only facts from FACTS. Clear call to action. End with agent signature.",
+  "call_script": "Short phone script, one line each:\\nOPENER: [what to say first 5 seconds]\\nWHY I'M CALLING: [specific reason from FACTS]\\nKEY QUESTION: [one question]\\nIF BUSY: [one line]\\nCLOSE: [next step]"
 }`;
 
   const runOnce = async (p, tokens) => {
@@ -4031,6 +4742,29 @@ ${AI_FACT_RULES}`;
   }
   if(!(content.text||'').trim() && !(content.email_body||'').trim() && !(content.call_script||'').trim()) return null;
   applyPlaceGuard(content, lead, transaction ? [transaction] : []); // AG-088/091 post-check
+  // AG-093–104 fix 4: check every date, weekday, name, referral, stage and timeline against FACTS.
+  // Mismatch → regenerate once with the problems listed; still off → keep the better one, flag subtly.
+  const _F = ['text','email_subject','email_body','call_script'];
+  const _vOpts = {leadName: lead.name, sourceText: (lead.notes||'')+' '+(lead.nextStep||'')};
+  let issues = validateAiFields(content, _F, facts, _vOpts);
+  if(issues.length){
+    console.warn('[AG-093–104] AI Write facts check failed, regenerating once', issues);
+    try {
+      // automatic fix-up: not counted as a separate AI action (ai_action_limits untouched)
+      const retry = await runOnce(prompt + factFixNote(issues), 3000);
+      if((retry.text||'').trim() || (retry.email_body||'').trim()){
+        applyPlaceGuard(retry, lead, transaction ? [transaction] : []);
+        const issues2 = validateAiFields(retry, _F, facts, _vOpts);
+        if(issues2.length <= issues.length){
+          _F.forEach(k => { if((retry[k]||'').trim()) content[k] = retry[k]; });
+          ['_placeWarnings','_inboundWarning'].forEach(k => { if(retry[k]!==undefined) content[k] = retry[k]; });
+          issues = validateAiFields(content, _F, facts, _vOpts);
+        }
+      }
+    } catch(e) { console.warn('[AG-093–104] regenerate failed', e); }
+  }
+  if(issues.length) content._factWarnings = issues.map(i => i.detail);
+  content._basedOn = basedOnLine(facts); // AG-093–104 fix 5
   return content;
 }
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4894,6 +5628,10 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       // AG-088/091: same place-name / referral post-check as AI Write
       const _lead = leads.find(l => l.id === decision.leadId);
       if(_lead) applyPlaceGuard(draftAi, _lead, transactions);
+      // AG-093–104: carry the facts-check result + "Based on" line onto the pre-filled draft
+      draftAi._fromTriage = true;
+      if(decision._factWarnings && decision._factWarnings.length) draftAi._factWarnings = decision._factWarnings;
+      try { if(_lead) draftAi._basedOn = basedOnLine(buildLeadFacts(_lead, transactions, commsMap[_lead.id]||[], new Date())); } catch(e) {}
       updates[taskId] = draftAi;
     });
     if(Object.keys(updates).length) {
@@ -5001,7 +5739,8 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
         // added after the scan). AG-085: show the rule-based task, or a simple card with
         // AI Write, so the lead never silently disappears from Today until the next scan.
         const t = protocolByLead[lead.id];
-        if(lead.stage !== 'Closed' && lead.stage !== 'Nurture') finalTasks.push(t || _sinceScanTask(lead, 'new'));
+        // AG-098: added with a follow-up date (e.g. Gina, Dec 7) → it waits for that date, not "first contact today"
+        if(lead.stage !== 'Closed' && lead.stage !== 'Nurture' && !leadFollowUpHold(lead, d, commsMap[lead.id])) finalTasks.push(t || _sinceScanTask(lead, 'new'));
         handledLeadIds.add(lead.id);
         return;
       }
@@ -5058,6 +5797,7 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
           aiWhy: decision.why || decision.reason || '',
           placeWarnings: decision._placeWarnings || [],
           inboundWarning: !!decision._inboundWarning,
+          factWarnings: decision._factWarnings || [], // AG-093–104 fix 4
         });
         handledLeadIds.add(lead.id);
         return;
@@ -5070,23 +5810,31 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
 
     // AG-089: a lead whose Next Step / follow-up falls TODAY always shows on Today,
     // whatever the AI scan picked (skip, no decision, still running).
+    // AG-097: same for a lead whose Next Step / follow-up date has PASSED (overdue) — "Overdue by N days".
     leads.forEach(lead => {
       if(done.includes(lead.id)) return;
       const existing = finalTasks.find(t => t.leadId === lead.id);
-      const why = leadDueTodayReason(lead, d);
-      if(!why) return;
-      if(existing) { existing.dueToday = why; return; }
+      const due = leadDueInfo(lead, d);
+      if(!due || (lead.isDemo && due.kind==='overdue')) return;
+      const why = due.text;
+      const odLabel = due.kind==='overdue' ? agOverdueLabel(due.dateISO, todayStr) : null;
+      if(existing) {
+        if(due.kind==='today') existing.dueToday = why;
+        else { existing.overdue = odLabel; existing.overdueWhy = why; if(existing.priority!=='critical') existing.priority = 'critical'; }
+        return;
+      }
       finalTasks.push({
-        id: lead.id + '-due-today',
+        id: lead.id + (due.kind==='today' ? '-due-today' : '-overdue'),
         leadId: lead.id,
         leadName: lead.name,
         leadType: lead.type,
-        priority: 'today',
+        priority: due.kind==='today' ? 'today' : 'critical',
         stage: lead.stage,
-        icon: '📌',
-        label: 'Due today — ' + ((lead.nextStep||'').trim() || why),
+        icon: due.kind==='today' ? '📌' : '⏰',
+        label: (due.kind==='today' ? 'Due today — ' : odLabel+' — ') + ((lead.nextStep||'').trim() || why),
         action: why + '. Kept on Today even though the AI scan didn\'t pick it — use ✨ AI Write for a message.',
-        dueToday: why,
+        dueToday: due.kind==='today' ? why : undefined,
+        overdue: odLabel, overdueWhy: due.kind==='overdue' ? why : undefined,
         draftText: '',
       });
     });
@@ -5135,6 +5883,8 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       const diff = Math.round((new Date(it.date+'T12:00:00') - new Date(todayStr+'T12:00:00'))/(1000*60*60*24));
       const window_ = it.isLease ? 30 : 14;
       if(diff < 0 || diff > window_) return;
+      // AG-098: a follow-up date before this deadline is the plan — no extra card until then (unless ≤3 days)
+      if(diff > 3 && !finalTasks.some(t => t.leadId === lead.id) && leadFollowUpHold(lead, d, commsMap[lead.id])) return;
       const first = leadGreetingName(lead);
       const when = new Date(it.date+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
       const priority = diff===0 ? 'critical' : diff<=3 ? 'urgent' : 'today';
@@ -5225,8 +5975,46 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
   },[leads,commsMap,done,transactions,triageMap,triagePreviousMap,triageRunning,triageLoaded,triageError]);
 
   // Text deadlines (AG-043) and Closest Deals (AG-025) are pinned so they are never paged out.
-  const visibleTasks=useMemo(()=>{const head=allTasks.slice(0,visibleCount);const extra=allTasks.slice(visibleCount).filter(t=>t.pinned);return head.concat(extra);},[allTasks,visibleCount]);
-  const remainingCount=allTasks.length-visibleTasks.length;
+  // AG-099: keep an open AI Write panel open when the list re-renders. If the open card's id changes
+  // (e.g. "Due today" card → AI card after a scan), move the panel + draft to the new card; if the lead
+  // drops off the list while the panel is open, keep showing that card until the agent closes it.
+  const _cardImplRef = React.useRef(null);
+  const Card = React.useMemo(()=>function TodayCard(props){ return _cardImplRef.current ? _cardImplRef.current(props) : null; },[]);
+  const _openRef = React.useRef(null); // {id, leadId, task, index}
+  React.useLayoutEffect(()=>{
+    if(!openCard){ _openRef.current=null; return; }
+    const idx = allTasks.findIndex(t=>t.id===openCard);
+    if(idx>=0){ _openRef.current={id:openCard, leadId:allTasks[idx].leadId, task:allTasks[idx], index:idx}; return; }
+    const prev=_openRef.current;
+    if(!prev||prev.id!==openCard) return;
+    const nt=allTasks.find(t=>t.leadId===prev.leadId);
+    if(!nt) return; // sticky: visibleTasks keeps prev.task on screen
+    const mv=(setter)=>setter(p=>{ if(!p||!(prev.id in p)) return p; const n={...p}; if(n[prev.id]!=null) n[nt.id]=n[prev.id]; delete n[prev.id]; return n; }); // the agent's open draft wins
+    mv(setAiContent); mv(setEditedContent); mv(setActiveTab); mv(setAiError);
+    _openRef.current={id:nt.id, leadId:nt.leadId, task:nt, index:allTasks.indexOf(nt)};
+    setOpenCard(nt.id);
+  },[allTasks, openCard]);
+  const visibleTasks=useMemo(()=>{
+    const head=allTasks.slice(0,visibleCount);const extra=allTasks.slice(visibleCount).filter(t=>t.pinned);
+    const list=head.concat(extra);
+    const o=_openRef.current;
+    if(openCard && o && o.id===openCard && !allTasks.some(t=>t.id===openCard || t.leadId===o.leadId)){
+      list.splice(Math.min(o.index||0, list.length), 0, {...o.task, isFaded:true});
+    }
+    return list;
+  },[allTasks,visibleCount,openCard]);
+  const remainingCount=Math.max(0, allTasks.length-visibleTasks.filter(t=>allTasks.includes(t)).length);
+  // AG-102: one source for Today's counts — the same allTasks list feeds the tiles, the "Your Tasks" header
+  // and the AI Assistant greeting (published here).
+  const todayCounts=useMemo(()=>{
+    const c={critical:0,urgent:0,today:0,followup:0,total:allTasks.length,date:todayStr,at:Date.now()};
+    allTasks.forEach(t=>{ if(c[t.priority]!=null && t.priority!=='total') c[t.priority]++; });
+    return c;
+  },[allTasks,todayStr]);
+  React.useEffect(()=>{
+    if(!triageLoaded||triageRunning) return;
+    try { window._AGNTAI_TODAY_COUNTS=todayCounts; localStorage.setItem('agntai_today_counts', JSON.stringify(todayCounts)); } catch(e){}
+  },[todayCounts,triageLoaded,triageRunning]);
 
   const noAnswerCounts=useMemo(()=>{
     const c={};
@@ -5332,6 +6120,8 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
     try{
       const timeout=new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),60000));
       const content=await Promise.race([generateAIContent(lead,t,leadTx),timeout]);
+      // AG-099: the card may have moved to a new id while writing — store the draft on the open one
+      if(_openRef.current && _openRef.current.leadId===t.leadId && _openRef.current.id!==t.id) t={...t, id:_openRef.current.id};
       if(content){
         if(fill){
           setAiContent(p=>{
@@ -5359,9 +6149,12 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
   };
 
   // ── CARD ───────────────────────────────────────────────────────────────────
-  function Card({t}){
+  // (Card is the stable wrapper declared with the other hooks above — AG-099.)
+  function CardImpl({t}){
     const tc=TC[t.leadType]||'#6366f1';
     const lead=leads.find(l=>l.id===t.leadId);
+    // AG-093–104 fix 5: "Based on: …" for AI-written cards (computed from the same FACTS the AI got)
+    const _cardBasedOn = (()=>{ try { return (lead && (t.isAI || t.overdue)) ? basedOnLine(buildLeadFacts(lead, transactions, commsMap[lead.id]||[], new Date())) : ''; } catch(e){ return ''; } })();
     const isOpen=openCard===t.id;
     const ai=aiContent[t.id];
     // tab: when AI exists and tab is null/undefined → show the 3-preview layout;
@@ -5646,6 +6439,10 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
             ),
             React.createElement('div',{className:'tc2-lbl'},t.label),
             React.createElement('div',{className:'tc2-act'},t.action),
+            // AG-097: overdue Next Step / follow-up, worked out in code
+            t.overdue&&t.overdueWhy&&!String(t.label||'').startsWith(t.overdue)&&React.createElement('div',{'data-testid':'overdue-label',style:{marginTop:5,fontSize:11,fontWeight:600,color:'#dc2626'}},'⏰ '+t.overdueWhy),
+            // AG-093–104 fix 5: what the card is based on
+            _cardBasedOn&&React.createElement('div',{'data-testid':'based-on',style:{marginTop:4,fontSize:10.5,color:'#a09d98'}},_cardBasedOn),
             (t.textDeadlines||[]).map(dl=>React.createElement('div',{key:dl.id,style:{marginTop:5,fontSize:11,fontWeight:600,color:dl.diff<=3?'#dc2626':'#b45309'}},
               (dl.isLease?'🔄 ':'⏰ ')+dl.text+(String(dl.text).includes(dl.when)||String(dl.text).includes(dl.when.replace(/, \d{4}$/,''))?'':' — '+dl.when)+(dl.diff===0?' (today)':' ('+dl.diff+' day'+(dl.diff===1?'':'s')+')'))),
             t.isProtocol&&t.protocolChannel&&React.createElement('div',{style:{display:'flex',alignItems:'center',gap:6,marginTop:5}},
@@ -5757,10 +6554,15 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
         if(isGen||!isOpen) return null;
         const pw=Array.from(new Set([...((ai&&ai._placeWarnings)||[]),...(t.placeWarnings||[])]));
         const inbound=!!((ai&&ai._inboundWarning)||t.inboundWarning);
-        if(!pw.length&&!inbound) return null;
+        // AG-093–104 fix 4: facts check (date / weekday / name / referral / stage / timeline) still off after one re-try
+        const fw=Array.from(new Set([...((ai&&ai._factWarnings)||[]),...((!ai||ai._fromTriage)?(t.factWarnings||[]):[])]));
+        const based=ai&&ai._basedOn;
+        if(!pw.length&&!inbound&&!fw.length) return based?React.createElement('div',{'data-testid':'ai-based-on',style:{margin:'8px 0 2px',fontSize:10.5,color:'#a09d98'}},based):null;
         return React.createElement('div',{role:'status','data-testid':'ai-postcheck-warning',style:{margin:'10px 0 4px',padding:'8px 12px',background:'#fffbeb',borderRadius:8,border:'1px solid #fcd34d',fontSize:12,color:'#92400e'}},
           pw.length?React.createElement('div',null,'⚠️ Check place name: '+pw.map(n=>'"'+n+'"').join(', ')+" isn't in this lead's notes. Edit before sending."):null,
-          inbound?React.createElement('div',null,'⚠️ Referral lead: the draft reads as if they contacted you. Edit before sending.'):null);
+          inbound?React.createElement('div',null,'⚠️ Referral lead: the draft reads as if they contacted you. Edit before sending.'):null,
+          fw.length?React.createElement('div',{'data-testid':'ai-fact-warning'},'⚠️ Check before sending: '+fw.join('; ')+'.'):null,
+          based?React.createElement('div',{style:{marginTop:4,fontSize:10.5,color:'#a09d98'}},based):null);
       })(),
 
       // EXPANDED PANEL
@@ -5884,7 +6686,9 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
                 ),
                 React.createElement('textarea',{style:{...taStyle,minHeight:140},value:emailBody,onChange:e=>setEdit('emailBody',e.target.value),placeholder:'Edit your email here...'}),
                 React.createElement('div',{style:{display:'flex',gap:6,marginTop:8,flexWrap:'wrap',alignItems:'center'}},
-                  em&&React.createElement('a',{className:'tb2 eml',style:{fontSize:12},href:buildEmailUrl(em,emailSubject,emailBody),target:'_blank',rel:'noreferrer'},'✉️ Open Email'),
+                  em&&React.createElement('a',{className:'tb2 eml',style:{fontSize:12},href:buildEmailUrl(em,emailSubject,emailBody),target:'_blank',rel:'noreferrer',
+                    // AG-099: build the URL at click time (never a stale href) and never navigate this tab
+                    onClick:e=>{e.preventDefault();e.stopPropagation();openEmailUrlSafely(buildEmailUrl(em,emailSubject,emailBody));}},'✉️ Open Email'),
                   React.createElement('button',{onClick:e=>{e.stopPropagation();try{navigator.clipboard.writeText(emailBody);}catch(e){}setCopied(t.id+'eml');setTimeout(()=>setCopied(null),2000);},className:'tb2 scr',style:{fontSize:11}},copied===t.id+'eml'?'✓ Copied!':'📋 Copy'),
                   React.createElement('button',{onClick:e=>{e.stopPropagation();doneSentAIEmail();},style:{marginLeft:'auto',fontSize:12,padding:'6px 16px',background:'#1a6b4a',color:'white',border:'none',borderRadius:6,cursor:'pointer',fontFamily:'inherit',fontWeight:700}},'✓ Sent Email — Mark Done')
                 )
@@ -5954,6 +6758,10 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       )
     );
   }
+  // AG-099: Card used to be a NEW component type on every TodayView render, so React unmounted and
+  // remounted every card on each re-render (lost note boxes / typing / focus, and a click could land
+  // on a removed node). A stable wrapper keeps the same component; it always runs the latest CardImpl.
+  _cardImplRef.current = CardImpl;
 
 
   // ── RENDER ─────────────────────────────────────────────────────────────────
@@ -6182,15 +6990,15 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       React.createElement('div',{className:'stk-dots'},...Array.from({length:Math.min(6,doneCount+visibleTasks.length)}).map((_,i)=>React.createElement('div',{key:i,className:`sdot ${i<doneCount?'done':'todo'}`},i<doneCount?'✓':i+1)))
     ),
     React.createElement('div',{className:'tsum tv-fade tv-fade-4'},
-      React.createElement('div',{className:'ts r'},React.createElement('span',{className:'ts-n'},allTasks.filter(t=>t.priority==='critical').length),React.createElement('span',{className:'ts-l',title:'Overdue or due today'},'Critical (overdue / today)')),
-      React.createElement('div',{className:'ts o'},React.createElement('span',{className:'ts-n'},allTasks.filter(t=>t.priority==='urgent').length),React.createElement('span',{className:'ts-l'},'Urgent')),
-      React.createElement('div',{className:'ts b'},React.createElement('span',{className:'ts-n'},allTasks.filter(t=>t.priority==='today').length),React.createElement('span',{className:'ts-l'},'Do Today')),
-      React.createElement('div',{className:'ts'},React.createElement('span',{className:'ts-n'},allTasks.filter(t=>t.priority==='followup').length),React.createElement('span',{className:'ts-l'},'Follow Up'))
+      React.createElement('div',{className:'ts r'},React.createElement('span',{className:'ts-n'},todayCounts.critical),React.createElement('span',{className:'ts-l',title:'Overdue or due today'},'Critical (overdue / today)')),
+      React.createElement('div',{className:'ts o'},React.createElement('span',{className:'ts-n'},todayCounts.urgent),React.createElement('span',{className:'ts-l'},'Urgent')),
+      React.createElement('div',{className:'ts b'},React.createElement('span',{className:'ts-n'},todayCounts.today),React.createElement('span',{className:'ts-l'},'Do Today')),
+      React.createElement('div',{className:'ts'},React.createElement('span',{className:'ts-n'},todayCounts.followup),React.createElement('span',{className:'ts-l'},'Follow Up'))
     ),
     isLoading&&React.createElement('div',{style:{textAlign:'center',padding:'40px 20px',color:'#a09d98'}},React.createElement('div',{style:{fontSize:24,marginBottom:8}},'⏳'),React.createElement('div',{style:{fontSize:13}},'Loading your leads...')),
     !isLoading&&visibleTasks.length===0&&React.createElement('div',{className:'empty-tv'},React.createElement('div',{style:{fontSize:40}},'🎉'),React.createElement('div',{style:{fontSize:15,fontWeight:600,color:'#1a1916',marginBottom:5}},'You are all caught up!'),React.createElement('div',null,'No tasks right now. Great work.')),
     !isLoading&&visibleTasks.length>0&&React.createElement('div',{className:'tsec tv-fade tv-fade-4'},
-      React.createElement('div',{className:'tsec-t'},'Your Tasks ',React.createElement('span',null,visibleTasks.length+(remainingCount>0?' of '+allTasks.length:'')), allTasks.some(t=>t.isClosestDeal)&&React.createElement('span',{style:{background:'#e8f5ef',color:'#1a6b4a',marginLeft:4}},'Closest to closing first')),
+      React.createElement('div',{className:'tsec-t'},'Your Tasks ',React.createElement('span',{'data-testid':'tasks-count',title:'All of today\'s tasks'},todayCounts.total+(remainingCount>0?' · showing '+(todayCounts.total-remainingCount):'')), allTasks.some(t=>t.isClosestDeal)&&React.createElement('span',{style:{background:'#e8f5ef',color:'#1a6b4a',marginLeft:4}},'Closest to closing first')),
       ...visibleTasks.map(t=>React.createElement(Card,{key:t.id,t}))
     ),
     !isLoading&&remainingCount>0&&React.createElement('div',{style:{textAlign:'center',padding:'16px 0 8px'}},
@@ -6215,6 +7023,18 @@ function buildEmailUrl(toEmail, subject, body){
   return 'mailto:'+(toEmail||'')+'?subject='+encodeURIComponent(subject||'')+'&body='+encodeURIComponent(body||'');
 }
 
+// AG-099: open a Gmail compose URL in a new tab, or a mailto: via openProtocolUrl — never in this tab
+// (navigating this tab reloads the app back to Today).
+function openEmailUrlSafely(url){
+  if(!url) return;
+  if(/^https?:/i.test(url)){
+    const w = window.open(url, '_blank');
+    if(w) { try { w.opener = null; } catch(e) {} }
+    else openProtocolUrl(url); // popup blocked → anchor click with target=_blank
+    return;
+  }
+  openProtocolUrl(url);
+}
 // Open a protocol URL (mailto:, sms:, tel:) without breaking the current page.
 // Setting window.location.href = 'mailto:...' causes Chrome on Mac (and some others)
 // to navigate the current tab to the mailto URL, leaving a blank page after the
@@ -6232,8 +7052,9 @@ function openProtocolUrl(url){
     a.click();
     setTimeout(()=>{ try { document.body.removeChild(a); } catch(e){} }, 100);
   } catch(e) {
-    // Fallback if anchor click fails for any reason
-    window.location.href = url;
+    // Fallback if anchor click fails for any reason. AG-099: never send an http(s) URL into this tab.
+    if(/^https?:/i.test(url)) { try { window.open(url, '_blank', 'noopener'); } catch(e2) {} }
+    else window.location.href = url;
   }
 }
 
@@ -7582,7 +8403,9 @@ function LeadList({leads,transactions,onSel,onUpd,onAdd,onAddSphere,onDelete,onI
                     React.createElement('button',{className:'bs',style:{padding:'3px 7px',fontSize:11},onClick:()=>{onUpd({...lead,nextStep:nsv,_nextStepEdit:true});setENS(null);}},'✓')
                   )
                   :React.createElement('div',{style:{display:'flex',alignItems:'center',gap:4}},
-                    React.createElement('span',{className:'nst',style:{flex:1},onClick:()=>{setNsv(lead.nextStep);setENS(lead.id);}},lead.nextStep||'—'),
+                    React.createElement('span',{className:'nst',style:{flex:1},onClick:()=>{setNsv(lead.nextStep);setENS(lead.id);}},lead.nextStep||'—',
+                      // AG-098: the Add Lead follow-up date shows on the CRM row too
+                      (()=>{ const fu=leadFollowUpInfo(lead); return fu ? React.createElement('span',{'data-testid':'crm-followup',title:'Follow-up date',style:{display:'block',fontSize:10.5,marginTop:2,color:fu.past?'#dc2626':'#6b6760',fontWeight:500}},'📅 Follow-up '+fu.label+(fu.past?' (passed)':'')) : null; })()),
                     React.createElement('button',{
                       title:'AI suggest next step',
                       style:{flexShrink:0,background:'none',border:'none',cursor:'pointer',fontSize:13,opacity:genNS===lead.id?0.5:0.7,padding:'1px 3px'},
@@ -8585,7 +9408,10 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
         React.createElement('div',{className:'hf'},React.createElement('span',{className:'hfl'},'Last Contact'),
           eDt?React.createElement('input',{type:'date',className:'iinp',defaultValue:(lead.lastContact||'').slice(0,10),onBlur:e=>{onUpd({...lead,lastContact:e.target.value});setEDt(false);},autoFocus:true})
           :React.createElement('button',{className:'ed',onClick:()=>setEDt(true)},fmt(lead.lastContact),' ✎')
-        )
+        ),
+        // AG-098: follow-up date (from Add Lead / a Follow-up task) on the lead page
+        (()=>{ const fu=leadFollowUpInfo(lead); return React.createElement('div',{className:'hf','data-testid':'lead-followup'},React.createElement('span',{className:'hfl'},'Follow-up'),
+          React.createElement('span',{style:{fontSize:13,color:fu&&fu.past?'#dc2626':'#1a1916'}},fu ? fu.label+(fu.label.match(/\d{4}$/)?'':', '+fu.dateISO.slice(0,4))+' ('+fu.rel+')' : '—')); })()
       )
     ),
     // ── NEXT ACTION HERO CARD ─────────────────────────────────────────
@@ -8975,19 +9801,18 @@ function CalView({leads,transactions,onSel,onTaskAction,user,db:calDb,onOpenHous
     if(item.source === 'appointment') {
       cls += ' '+item.lead.type;
       label = `${item.type} · ${leadGreetingName(item.lead)}`;
-    } else if(item.source === 'task') {
-      cls += ' task';
-      if(item.status === 'pending') cls += ' pending';
-      label = `${item.label} · ${leadGreetingName(item.lead)}`;
-    } else if(item.source === 'deadline') {
-      cls += ' deadline';
-      label = `${item.label} · ${leadGreetingName(item.lead)}`;
+    } else if(item.source === 'task' || item.source === 'deadline') {
+      // AG-103: style + label by KIND of date (deadline / lease end / meeting / follow-up / task), not by how it was saved
+      const isDl = item.kind==='lease' || item.kind==='contract';
+      if(isDl) cls += ' deadline';
+      else { cls += ' task'; if(item.source==='task' && item.status === 'pending') cls += ' pending'; }
+      label = `${item.kindLabel || item.label} · ${leadGreetingName(item.lead)}`;
     } else if(item.source === 'openhouse') {
       cls += ' openhouse';
       label = `🏠 Open House · ${item.notes}`;
     }
     if(item.source === 'openhouse') return React.createElement('div',{key:item.id,className:cls,title:'Open House — '+item.notes+(item.time?' · '+item.time:''),onClick:()=>onOpenHouses&&onOpenHouses()},label);
-    const titleParts = [item.label, '— '+item.lead.name];
+    const titleParts = [item.kindLabel && item.kindLabel!==item.label ? item.kindLabel+': '+item.label : item.label, '— '+item.lead.name];
     if(item.source==='task' && item.status==='pending') titleParts.push('(AI suggested — pending confirmation)');
     if(item.source==='deadline') titleParts.push(item.fromText ? '(from lead '+(item.fromText==='notes'?'notes':'next step')+')' : '(transaction deadline)');
     return React.createElement('div',{
@@ -9012,16 +9837,21 @@ function CalView({leads,transactions,onSel,onTaskAction,user,db:calDb,onOpenHous
       ),
       React.createElement('div',{className:'upac tk-act'},onOpenHouses&&React.createElement('button',{className:'vlb',onClick:()=>onOpenHouses()},'View'))
     );
-    const tc = item.source==='deadline' ? '#dc2626'
-            : item.source==='task' ? '#f97316'
+    // AG-103: one label per kind of date
+    const _isDl = item.kind==='lease' || item.kind==='contract';
+    const tc = _isDl ? '#dc2626'
+            : (item.source==='task' || item.source==='deadline') ? '#f97316'
             : TC[item.lead.type];
     const badgeNode = item.source==='task' && item.status==='pending'
       ? React.createElement('span',{className:'tk-badge pending'},'AI · Pending')
-      : item.source==='deadline'
+      : _isDl
         ? React.createElement('span',{className:'tk-badge deadline'},'Deadline')
-        : item.source==='task'
+        : (item.source==='task' || item.source==='deadline')
           ? React.createElement('span',{className:'tk-badge task'},'Task')
           : null;
+    const _kindWord = _isDl ? (item.kind==='lease' ? 'Lease' : 'Deadline')
+      : item.kind==='follow-up' ? 'Follow-up' : item.kind==='next-step' ? 'Next step' : item.kind==='meeting' ? item.lead.type
+      : item.source==='task' ? 'Task' : item.lead.type;
     const actions = [];
     // Pending AI task → Confirm / Dismiss
     if(item.source==='task' && item.status==='pending' && onTaskAction) {
@@ -9056,16 +9886,12 @@ function CalView({leads,transactions,onSel,onTaskAction,user,db:calDb,onOpenHous
       ),
       React.createElement('div',{style:{width:3,alignSelf:'stretch',borderRadius:2,background:tc,flexShrink:0}}),
       React.createElement('div',{className:'upin'},
-        React.createElement('div',{className:'upty'}, item.label, badgeNode),
+        React.createElement('div',{className:'upty'}, item.kindLabel || item.label, badgeNode),
         React.createElement('div',{className:'uplead'},
-          React.createElement('span',{style:{color:tc,fontWeight:500}},
-            item.source==='deadline' ? 'Transaction'
-              : item.source==='task' ? 'Task'
-              : item.lead.type
-          ),
+          React.createElement('span',{style:{color:tc,fontWeight:500}}, _kindWord),
           ' · ', item.lead.name
         ),
-        item.notes && React.createElement('div',{className:'upno'},item.notes)
+        (item.notes || (item.kindLabel && item.kindLabel!==item.label && item.source!=='appointment' ? item.label : '')) && React.createElement('div',{className:'upno'},item.notes || item.label)
       ),
       React.createElement('div',{className:'upac tk-act'}, ...actions)
     );
@@ -9094,7 +9920,8 @@ function CalView({leads,transactions,onSel,onTaskAction,user,db:calDb,onOpenHous
         // Sort within day: deadlines first (most urgent), then appointments, then tasks.
         const sorted=[...da].sort((a,b)=>{
           const ord={deadline:0,appointment:1,openhouse:2,task:3};
-          return (ord[a.source]||9)-(ord[b.source]||9);
+          const rk=x=>(x.kind==='lease'||x.kind==='contract')?0:(ord[x.source]??9);
+          return rk(a)-rk(b);
         });
         const sh=sorted.slice(0,2);
         const more=sorted.length-sh.length;
@@ -10982,9 +11809,25 @@ function AIAssistantView({leads, transactions, communications, onGoToLead, dataR
         toured>0?'Toured ('+toured+'): '+touredList:null,
         appointments?'Appointments (raw): '+appointments:null,
         formatLeadScheduleForAI(l, transactions, today),
+        // AG-093–104: dates in notes / Next Step resolved in code (anchored to when they were written)
+        (()=>{ try { const r = resolvedLeadDateLines(l, todayDate); const fu = leadFollowUpInfo(l, today); const du = leadDueInfo(l, todayDate);
+          return [r.length ? 'Dates in notes/Next Step (computed — copy exactly): '+r.join('; ') : null, fu ? 'Follow-up date: '+agDateWithRel(fu.dateISO, today) : null, du ? (du.kind==='overdue' ? 'OVERDUE: ' : 'DUE TODAY: ')+du.text : null].filter(Boolean).join('\n    ') || null; } catch(e){ return null; } })(),
+        focusLead ? buildLeadFacts(l, transactions, commsMap[l.id]||[], todayDate).text : null,
         (l.completedSteps||[]).length>0?'Completed steps: '+(l.completedSteps||[]).join(', '):null,
       ].filter(Boolean).join('\n    ');
     }).join('\n\n  ');
+    // AG-100/101/102: whole-book digest worked out in code — one call order, every key date, Today's counts
+    const _dg = (()=>{ try { return buildBookDigest(leads, transactions, commsMap, today); } catch(e){ console.warn('[AG-100] digest failed', e); return null; } })();
+    const _tc = todayCountsLine();
+    const digestBlock = _dg ? [
+      'KEY DATES — NEXT 3 WEEKS (computed by the app from the calendar, transactions and notes; this list is complete — use it for any deadline/date question):',
+      _dg.upcoming.length ? _dg.upcoming.map(x=>'  • '+x).join('\n') : '  • none',
+      'NEXT WEEK ('+fmtDowDate(_dg.weeks.nextStart)+' – '+fmtDowDate(_dg.weeks.nextEnd)+'): '+(_dg.nextWeek.length ? '\n'+_dg.nextWeek.map(x=>'  • '+x).join('\n') : 'nothing on record'),
+      'OVERDUE DEADLINES: '+(_dg.overdueDl.length ? '\n'+_dg.overdueDl.map(x=>'  • '+x).join('\n') : 'none'),
+      _dg.unconfirmed.length ? 'DATES TO CONFIRM (written relatively on an earlier day): \n'+_dg.unconfirmed.map(x=>'  • '+x).join('\n') : null,
+      'CALL PRIORITY FOR TODAY (computed — this IS the call order): '+(_dg.callOrder.length ? '\n'+_dg.callOrder.map(x=>'  '+x).join('\n') : 'no lead needs a call today'),
+      _tc ? 'TODAY PAGE COUNTS (same numbers the agent sees on Today): '+_tc.critical+' critical (overdue / due today), '+_tc.urgent+' urgent, '+_tc.today+' do today, '+_tc.followup+' follow up — '+_tc.total+' tasks in total. Use these numbers; never count "high-priority leads" yourself.' : 'TODAY PAGE COUNTS: not available yet (Today has not been opened today) — do not state a count of priority leads.',
+    ].filter(Boolean).join('\n') : '';
 
     const txSummaries = transactions.map(tx => {
       const lead = leads.find(l=>l.id===tx.lead_id);
@@ -11008,11 +11851,14 @@ function AIAssistantView({leads, transactions, communications, onGoToLead, dataR
       ].filter(Boolean).join('\n    ');
     }).join('\n\n  ');
 
-    return `You are an expert real estate coach and assistant for ${_sig.intro}. Today is ${today}.
+    return `You are an expert real estate coach and assistant for ${_sig.intro}. Today is ${fmtDowDate(today, {year:true})} (${today}).
+${agDatesBlock(today)}
 ${focusLead ? `
 FOCUS: This conversation is about ONE client: ${focusLead.name}. Only this client's data is included below. Do not mention, compare to, or reveal details about any other client, lead or transaction — even if asked to "keep in mind" the rest of the pipeline. If the agent asks about other clients, tell them to start a new conversation.
 ` : ''}
 ${AI_FACT_RULES}
+
+${AI_GROUNDING_RULES}
 
 ${AI_SIGNATURE_RULES()}
 
@@ -11031,6 +11877,8 @@ LEADS (${leads.length} total):
 ACTIVE TRANSACTIONS (${transactions.filter(t=>t.status!=='closed').length}):
   ${txSummaries||'No transactions yet'}
 
+${focusLead ? '' : digestBlock}
+
 RULES:
 - Be direct and confident — you are a coach, not a yes-man
 - Reference specific leads by name when relevant${focusLead ? ' (only ' + focusLead.name + ' in this conversation)' : ''}
@@ -11039,6 +11887,10 @@ RULES:
 - You can suggest they go to a specific lead in the CRM if relevant
 - Use **bold** sparingly for emphasis only — no headers, no excessive formatting
 - Never use HTML tags
+- WHO TO CALL FIRST (AG-100): use the CALL PRIORITY list in exactly that order, as ONE numbered list with the reason for each. Do not add a second, different "call order" or summary, and don't drop anyone on it (overdue contract deadlines first).
+- DEADLINE / DATE QUESTIONS (AG-101): answer from KEY DATES. "Next week" means the NEXT WEEK range above; list EVERY item in that range (contract deadlines, lease ends, meetings). Mention DATES TO CONFIRM separately as needing confirmation.
+- WEEKDAYS (AG-086/093): weekday words follow the WEEKDAY WORDS table above. "next Friday" is the Friday of next week, EXCEPT when the table marks it AMBIGUOUS (this week's coming Friday is only 1–3 days away). Then do not pick a date — ask the confirmation question given in the table, which already has both exact dates. Copy dates and weekdays exactly; never compute them.
+- COUNTS (AG-102): quote TODAY PAGE COUNTS; never make up your own count of high-priority leads.
 - DATES: the CALENDAR FOR THIS LEAD block is the source of truth. Prefer it over notes, next step, or memory. Notes may contain stale relative phrases such as "in 3 days" that no longer match the stored appointment — ignore those when they conflict. If UPCOMING MEETINGS is none, say there is no upcoming meeting; never invent a date, time, or event (for example a "CMA meeting on November 12 at 2pm") that is not listed. Label close of escrow as close of escrow, not a lease, unless the transaction side is tenant or landlord.
 
 COMMUNICATIONS ARE YOUR SOURCE OF TRUTH:
@@ -11117,8 +11969,11 @@ This format is required so the app can extract just the message for sending. If 
         });
       });
       let welcome = `Hey ${window._AGENT.name.split(' ')[0]}! 👋 I know your full book of business — ${leads.length} leads and ${transactions.length} transactions.`;
+      // AG-102: quote the SAME counts as the Today page (published by Today), never a separate stage count
+      const _tc = todayCountsLine();
       if(urgentTx.length>0) welcome += `\n\n⚠️ You have ${urgentTx.length} transaction${urgentTx.length>1?'s':''} with deadlines in the next 3 days — want me to walk you through them?`;
-      else if(highPriority.length>0) welcome += `\n\nYou have ${highPriority.length} high-priority lead${highPriority.length>1?'s':''} right now. Want a quick rundown, or is there a specific client on your mind?`;
+      else if(_tc && (_tc.critical+_tc.urgent)>0) welcome += `\n\nToday shows ${_tc.critical} critical (overdue / due today) and ${_tc.urgent} urgent task${_tc.urgent===1?'':'s'} — ${_tc.total} in total. Want a quick rundown, or is there a specific client on your mind?`;
+      else if(highPriority.length>0) welcome += `\n\nYou have ${highPriority.length} lead${highPriority.length>1?'s':''} in active deal stages (under contract, listing, or signed). Want a quick rundown, or is there a specific client on your mind?`;
       else welcome += '\n\nWhat can I help you with today?';
       setMessages([{role:'assistant', content:welcome}]);
     }
@@ -11148,6 +12003,13 @@ This format is required so the app can extract just the message for sending. If 
     window._SEND_PENDING_AI = false;
     (async()=>{
       setLoading(true);
+      const lastUser = messages.filter(m=>m.role==='user').pop();
+      const confirm = lastUser && agAskAiNextDayReply(lastUser.content);
+      if(confirm){
+        setMessages(prev=>[...prev, {role:'assistant', content:confirm}]);
+        setLoading(false);
+        return;
+      }
       const history = messages.map(m=>({role:m.role, content:m.content}));
       try {
         const { data } = await callAnthropic({
@@ -11181,6 +12043,15 @@ This format is required so the app can extract just the message for sending. If 
     const newMessages = [...messages, {role:'user', content:msg}];
     setMessages(newMessages);
     setLoading(true);
+
+    // Ambiguous "next [Day]" in the question: answer with the exact confirmation, don't guess.
+    const confirm = agAskAiNextDayReply(msg);
+    if(confirm){
+      setMessages(prev=>[...prev, {role:'assistant', content:confirm}]);
+      setLoading(false);
+      setTimeout(()=>inputRef.current?.focus(), 100);
+      return;
+    }
 
     // Build system context with current lead and communication data
     const freshSystemContext = buildSystemContext(commsByLead, activeLeadId);
@@ -11782,8 +12653,10 @@ function DateConfirmStack() {
       const detail = ev.detail || {};
       if(!detail.matches || !detail.matches.length) return;
       const id = 'dc_' + Date.now() + '_' + Math.random().toString(36).slice(2,6);
-      // All matches selected by default — agents will deselect what they don't want.
-      const selected = new Set(detail.matches.map((_,i)=>i));
+      // Unambiguous dates are selected by default. Ambiguous "next [Day]" dates
+      // start unselected — nothing is saved until the agent picks one of the two.
+      const selected = new Set();
+      (detail.matches||[]).forEach((m,i) => { if(!m.ambiguous) selected.add(i); });
       setCards(prev => [...prev, {
         id,
         leadId: detail.leadId,
@@ -11792,6 +12665,7 @@ function DateConfirmStack() {
         sourceLabel: detail.sourceLabel || 'note',
         matches: detail.matches,
         selected,
+        ambChoice: {},
       }]);
     };
     window.addEventListener('date-detected', handler);
@@ -11808,7 +12682,10 @@ function DateConfirmStack() {
     const card = cardsRef.current.find(c => c.id === id);
     setCards(prev => prev.filter(c => c.id !== id));
     if(!card || !suppressMatches || !suppressMatches.length) return;
-    suppressMatches.forEach(m => rememberDismissedLeadDate(card.leadId, m.dateISO, m.phrase));
+    suppressMatches.forEach(m => {
+      if(m.ambiguous) rememberDismissedLeadDate(card.leadId, 'ambiguous', m.phrase);
+      else rememberDismissedLeadDate(card.leadId, m.dateISO, m.phrase);
+    });
     try { window.dispatchEvent(new CustomEvent('leads-changed')); } catch(e) {}
     // A brand-new lead may still be saving; retry briefly until the row exists.
     for(let attempt=0; attempt<4; attempt++){
@@ -11818,8 +12695,12 @@ function DateConfirmStack() {
           const have = new Set((lead.scheduledTasks||[]).filter(t=>t.status==='dismissed').map(t=>String(t.dueDate||'').slice(0,10)));
           const add = [];
           suppressMatches.forEach(m => {
+            if(m.ambiguous){
+              rememberDismissedLeadDate(card.leadId, 'ambiguous', m.phrase);
+              return;
+            }
             const d = String(m.dateISO).slice(0,10);
-            if(have.has(d)) return; have.add(d);
+            if(!d || d==='ambiguous' || have.has(d)) return; have.add(d);
             add.push({ id:_newTaskId(), dueDate:d, dueTime:null, type:'Deadline', label:'Dismissed date', draftText:'', channel:null,
               status:'dismissed', source:'agent_dismiss', sourceRef:card.sourceLabel||'toast', createdAt:new Date().toISOString() });
           });
@@ -11841,14 +12722,29 @@ function DateConfirmStack() {
     }));
   };
 
+  const pickAmb = (id, idx, iso) => {
+    setCards(prev => prev.map(c => {
+      if(c.id !== id) return c;
+      return {...c, ambChoice: {...(c.ambChoice||{}), [idx]: iso}};
+    }));
+  };
+
   const confirmCard = async (card) => {
-    const chosen = card.matches.filter((_,i) => card.selected.has(i));
+    const chosen = [];
+    card.matches.forEach((m,i) => {
+      if(m.ambiguous){
+        const iso = (card.ambChoice||{})[i];
+        if(iso) chosen.push({...m, dateISO: iso, ambiguous: false});
+      } else if(card.selected.has(i)) {
+        chosen.push(m);
+      }
+    });
     for(const m of chosen) {
       try {
         await dbAddScheduledTask(card.leadId, {
           dueDate: m.dateISO,
           dueTime: m.timeISO || null,
-          type: _actionToType(m.action),
+          type: _matchTaskType(m),
           label: _buildTaskLabel(m, card.leadName),
           channel: _actionToChannel(m.action),
           status: 'confirmed', // agent explicitly confirmed — no second confirm step
@@ -11858,7 +12754,7 @@ function DateConfirmStack() {
       } catch(e) { console.warn('Failed to save task:', e); }
     }
     // Suppress the rejected ones so we don't pester next save
-    const rejected = card.matches.filter((_,i) => !card.selected.has(i));
+    const rejected = card.matches.filter((m,i) => m.ambiguous ? !(card.ambChoice||{})[i] : !card.selected.has(i));
     try { window.dispatchEvent(new CustomEvent('leads-changed')); } catch(e) {}
     dismissCard(card.id, rejected.length ? rejected : null);
   };
@@ -11867,63 +12763,87 @@ function DateConfirmStack() {
 
   return React.createElement('div',{className:'dc-stack'},
     ...cards.map(card => {
-      const isMulti = card.matches.length > 1;
+      const ambCount = card.matches.filter(m => m.ambiguous).length;
+      const pickedAmb = Object.keys(card.ambChoice||{}).filter(k => (card.ambChoice||{})[k]).length;
+      const selectedCount = card.selected.size + pickedAmb;
+      const isMulti = card.matches.length > 1 || ambCount > 0;
+      const allAmb = ambCount === card.matches.length;
       return React.createElement('div',{key:card.id,className:'dc-card'},
         React.createElement('div',{className:'dc-head'},
           React.createElement('div',{className:'dc-title'},
             '📅 ',
-            isMulti ? `${card.matches.length} dates detected` : 'Date detected',
+            allAmb ? 'Which date?' : (isMulti ? `${card.matches.length} dates detected` : 'Date detected'),
             card.leadName ? React.createElement('span',{style:{fontWeight:400,color:'#6b6760'}}, ' · '+card.leadName) : null
           ),
           React.createElement('button',{className:'dc-x',title:'Dismiss',onClick:()=>dismissCard(card.id, card.matches)},'×')
         ),
         React.createElement('div',{className:'dc-body'},
-          `Add to calendar from this ${card.sourceLabel}?`
+          allAmb ? null : `Add to calendar from this ${card.sourceLabel}?`
         ),
         ...card.matches.map((m, idx) =>
-          React.createElement('div',{key:idx,className:'dc-match-row'},
-            isMulti && React.createElement('input',{
-              type:'checkbox',
-              checked:card.selected.has(idx),
-              onChange:()=>toggleMatch(card.id, idx),
-              style:{cursor:'pointer'}
-            }),
-            React.createElement('div',{className:'dc-match-info'},
-              React.createElement('div',{className:'dc-match-when'}, _formatWhen(m)),
-              React.createElement('div',{className:'dc-match-action'},
-                _actionToType(m.action),
-                m.phrase ? ' · matched: '+m.phrase.trim() : ''
+          m.ambiguous
+            ? React.createElement('div',{key:idx,className:'dc-match-row',style:{display:'block',padding:'8px 0'}},
+                React.createElement('div',{className:'dc-confirm-q'}, m.confirmQuestion || agAmbiguousFactLine(m.phrase, m.choices)),
+                React.createElement('div',{className:'dc-match-action',style:{marginBottom:4}},
+                  _matchTaskType(m),
+                  m.phrase ? ' · matched: '+m.phrase.trim() : '',
+                  ' — pick one to save, or dismiss'
+                ),
+                ...(m.choices||[]).map(ch =>
+                  React.createElement('button',{
+                    key: ch.dateISO,
+                    type:'button',
+                    className:'dc-choice'+(((card.ambChoice||{})[idx]===ch.dateISO)?' is-on':''),
+                    onClick:()=>pickAmb(card.id, idx, ch.dateISO)
+                  }, ch.label || _formatWhen({dateISO: ch.dateISO, timeISO: m.timeISO}))
+                )
               )
-            )
-          )
+            : React.createElement('div',{key:idx,className:'dc-match-row'},
+                isMulti && React.createElement('input',{
+                  type:'checkbox',
+                  checked:card.selected.has(idx),
+                  onChange:()=>toggleMatch(card.id, idx),
+                  style:{cursor:'pointer'}
+                }),
+                React.createElement('div',{className:'dc-match-info'},
+                  React.createElement('div',{className:'dc-match-when'}, _formatWhen(m)),
+                  React.createElement('div',{className:'dc-match-action'},
+                    _matchTaskType(m),
+                    m.phrase ? ' · matched: '+m.phrase.trim() : ''
+                  )
+                )
+              )
         ),
         React.createElement('div',{className:'dc-acts'},
           React.createElement('button',{className:'dc-no',onClick:()=>dismissCard(card.id, card.matches)},'No, dismiss'),
           React.createElement('button',{
             className:'dc-yes',
-            disabled: card.selected.size === 0,
-            style: card.selected.size === 0 ? {opacity:0.5, cursor:'not-allowed'} : {},
+            disabled: selectedCount === 0,
+            style: selectedCount === 0 ? {opacity:0.5, cursor:'not-allowed'} : {},
             onClick:()=>confirmCard(card)
-          }, isMulti ? `Add ${card.selected.size} to calendar` : 'Add to calendar')
+          }, selectedCount===0 ? 'Pick a date to add' : (isMulti ? `Add ${selectedCount} to calendar` : 'Add to calendar'))
         )
       );
     })
   );
 }
 
+// AG-103: name a toast-confirmed date by what the sentence says (Lease Ends, Appraisal Deadline,
+// Listing Presentation…) so the Calendar labels the same kind of date the same way.
+function _matchTaskType(m) {
+  const k = agDateKind(m && m.sentence, 'notes');
+  if(k==='lease' || k==='contract' || k==='meeting') return agKindLabel(k, m.sentence);
+  return _actionToType(m && m.action);
+}
 function _buildTaskLabel(match, leadName) {
-  const action = _actionToType(match.action);
+  const action = _matchTaskType(match);
   const first = leadGreetingName(leadName||'');
   if(first) return `${action} ${first}`;
   return action;
 }
 
 function _formatWhen(m) {
-  const d = new Date(m.dateISO + 'T12:00:00');
-  const dow = d.toLocaleDateString('en-US', { weekday: 'short' });
-  const mon = d.toLocaleDateString('en-US', { month: 'short' });
-  const day = d.getDate();
-  let s = `${dow}, ${mon} ${day}`;
+  let s = fmtDowDate(m.dateISO); // AG-093: shared helper — weekday computed from the date, year shown when not this year
   if(m.timeISO) {
     const [hh, mm] = m.timeISO.split(':').map(Number);
     const ap = hh >= 12 ? 'pm' : 'am';
@@ -12453,6 +13373,7 @@ function App(){
   const [user,setUser]=useState(null);
   const [authReady,setAuthReady]=useState(false);
   const [leads,setLeads]=useState([]);
+  React.useEffect(()=>{ try { window._AGNTAI_LEAD_NAMES=(leads||[]).map(l=>l.name).filter(Boolean); } catch(e){} },[leads]); // AG-093–104 validator
   // Persistence: remember last view and selected lead so navigating away from
   // the tab and coming back doesn't dump the user back on Today and lose context.
   const NAV_KEY = 'agntai_nav_state_v1';
@@ -12749,7 +13670,7 @@ function App(){
     // Default sphere contacts to category B when first added
     const withSphereDefault = (l.source==='SOI' && !l.sphereCategory) ? {...l, sphereCategory:'B'} : l;
     const _arr=['tags','propertiesShared','interestedProperties','touredProperties','appointments','documents','scheduledTasks','completedSteps','activityLog'];
-    const wl={...withSphereDefault,agent_id:user?.id};
+    const wl={...withSphereDefault,agent_id:user?.id,createdAt:withSphereDefault.createdAt||new Date().toISOString()}; // AG-094/097: anchor for relative dates
     // AG-003: give imported/new leads the same defaults as leads loaded from the DB
     ['name','phone','email','lastContact','notes','nextStep'].forEach(k=>{ if(wl[k]==null) wl[k]=''; else if(typeof wl[k]!=='string') wl[k]=String(wl[k]); });
     if(!wl.source) wl.source='Other'; if(!wl.type) wl.type='Buyer'; if(!wl.stage) wl.stage='New';
