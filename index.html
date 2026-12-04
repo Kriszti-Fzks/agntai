@@ -2617,6 +2617,51 @@ function _valDateISO(mo, day, yr, todayISO){
   cands.sort((a,b) => Math.abs(a-t) - Math.abs(b-t));
   return localTodayStr(cands[0]);
 }
+// AG-116: does this draft mention a calendar date, in any usual format?
+// "Friday, November 20" / "Nov 20" / "Fri Nov 20" / "20 November" / "11/20" / "2026-11-20"
+// — with or without the weekday, long or short month, either order, optional year/ordinal.
+function _monNameRe(m){
+  const full = ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
+  if(!full) return '';
+  if(m===9) return '(?:September|Sept?\\.?)';
+  return '(?:'+full+'|'+full.slice(0,3)+')\\.?';
+}
+function draftMentionsDate(text, iso){
+  if(!text || !iso) return false;
+  const s = String(iso).slice(0,10); const [y,m,d] = s.split('-').map(Number);
+  if(!y||!m||!d) return false;
+  const monRe = _monNameRe(m);
+  const dayRe = String(d)+'(?:st|nd|rd|th)?';
+  const yearOpt = '(?:,?\\s*'+y+')?';
+  const wdOpt = '(?:(?:sun(?:day)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?)\\.?\\s*,?\\s+)?';
+  const md = new RegExp('\\b'+wdOpt+monRe+'\\s+'+dayRe+yearOpt+'\\b','i');
+  const dm = new RegExp('\\b'+wdOpt+dayRe+'\\s+(?:of\\s+)?'+monRe+yearOpt+'\\b','i');
+  const mm = String(m).padStart(2,'0'); const dd = String(d).padStart(2,'0');
+  const num = new RegExp('(?:\\b'+m+'[\\/\\-]'+d+'(?:[\\/\\-](?:'+y+'|'+String(y).slice(2)+'))?\\b|\\b'+mm+'[\\/\\-]'+dd+'(?:[\\/\\-](?:'+y+'|'+String(y).slice(2)+'))?\\b|\\b'+s+'\\b)');
+  try {
+    const shown = fmtDowDate(s);
+    const shownRe = new RegExp(shown.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/, /g, ',?\\s+').replace(/\s+/g, '\\s+'), 'i');
+    if(shownRe.test(text)) return true;
+  } catch(e) {}
+  return md.test(text) || dm.test(text) || num.test(text);
+}
+function draftNamesBothAmbiguous(text, a){
+  return ((a && a.dateISOs) || []).filter(iso => draftMentionsDate(text, iso)).length >= 2;
+}
+// Re-validate the draft the agent is actually looking at (the open tab, including edits),
+// not a first-attempt union stored on the AI payload. Preview (tab === null) has no
+// smeared banner — each channel is checked on its own when opened.
+function factWarningsForShownDraft(tab, parts, facts, opts){
+  parts = parts || {};
+  if(!facts) return [];
+  let fields;
+  if(tab==='email') fields = {email_subject: parts.email_subject||'', email_body: parts.email_body||''};
+  else if(tab==='sms' || tab==='text') fields = {text: parts.text||''};
+  else if(tab==='call') fields = {call_script: parts.call_script||''};
+  else return [];
+  const keys = Object.keys(fields).filter(k => typeof fields[k]==='string');
+  return validateAiFields(fields, keys, facts, opts).map(i => i.detail);
+}
 function validateAiText(text, facts, opts){
   const issues = [];
   if(!text || typeof text!=='string' || !facts) return issues;
@@ -2636,15 +2681,7 @@ function validateAiText(text, facts, opts){
     if(!facts.allowedDates.has(iso) && !ambHit){ const k='d'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'date', detail: shown+" isn't on this lead's record"}); } }
   }
   (facts.ambiguousDates||[]).forEach(a => {
-    const hits = (a.dateISOs||[]).filter(iso => {
-      const shown = fmtDowDate(iso);
-      const re = new RegExp(shown.replace(/, /g, ',?\\s+').replace(/\s+/g, '\\s+'), 'i');
-      // also bare "Dec 11" / "December 11"
-      const s = String(iso).slice(0,10); const [y,m,d] = s.split('-').map(Number);
-      const mon = ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
-      const monRe = new RegExp('\\b(?:'+mon+'|'+mon.slice(0,3)+')\\.?\\s+'+d+'\\b', 'i');
-      return re.test(text) || monRe.test(text);
-    });
+    const hits = (a.dateISOs||[]).filter(iso => draftMentionsDate(text, iso));
     if(hits.length===1){
       issues.push({type:'ambiguous', detail: agAmbiguousFactLine(a.phrase, a.choices)+' — the draft picks only one'});
     } else if(hits.length===0){
@@ -2671,11 +2708,7 @@ function validateAiText(text, facts, opts){
     if(allowedRel.has(phrase)) continue;
     // A draft that already names BOTH sides of an ambiguous date may still mention the week; that's ok only
     // when it named both dates. Otherwise flag it.
-    const namedBoth = (facts.ambiguousDates||[]).some(a => (a.dateISOs||[]).filter(iso => {
-      const s = String(iso).slice(0,10); const [y,m,d] = s.split('-').map(Number);
-      const mon = ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
-      return new RegExp('\\b(?:'+mon+'|'+mon.slice(0,3)+')\\.?\\s+'+d+'\\b','i').test(text);
-    }).length >= 2);
+    const namedBoth = (facts.ambiguousDates||[]).some(a => draftNamesBothAmbiguous(text, a));
     if(namedBoth) continue;
     const hint = (facts.ambiguousDates||[]).length
       ? ' — a date is still unconfirmed; ask which of the two dates, naming both, or leave the timing open'
@@ -5136,7 +5169,8 @@ ${AI_FACT_RULES}`;
       }
     } catch(e) { console.warn('[AG-093–104] regenerate failed', e); }
   }
-  if(issues.length) content._factWarnings = issues.map(i => i.detail);
+  // AG-116: always stamp the FINAL merged draft (clears a first-attempt flag if the retry fixed it).
+  content._factWarnings = issues.length ? issues.map(i => i.detail) : [];
   content._basedOn = basedOnLine(facts); // AG-093–104 fix 5
   return content;
 }
@@ -6944,7 +6978,15 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
         const pw=Array.from(new Set([...((ai&&ai._placeWarnings)||[]),...(t.placeWarnings||[])]));
         const inbound=!!((ai&&ai._inboundWarning)||t.inboundWarning);
         // AG-093–104 fix 4: facts check (date / weekday / name / referral / stage / timeline) still off after one re-try
-        const fw=Array.from(new Set([...((ai&&ai._factWarnings)||[]),...((!ai||ai._fromTriage)?(t.factWarnings||[]):[])]));
+        const fw=(()=>{
+          try {
+            const facts = lead ? buildLeadFacts(lead, transactions, commsMap[lead.id]||[], new Date()) : null;
+            const parts = {text:smsText, email_subject:emailSubject, email_body:emailBody, call_script:(ai&&ai.call_script)||''};
+            const opts = {leadName:(lead&&lead.name)||t.leadName, sourceText: lead ? ((lead.notes||'')+' '+(lead.nextStep||'')) : ''};
+            if(facts) return factWarningsForShownDraft(tab, parts, facts, opts);
+          } catch(e) {}
+          return Array.from(new Set([...((ai&&ai._factWarnings)||[]),...((!ai||ai._fromTriage)?(t.factWarnings||[]):[])]));
+        })();
         const based=ai&&ai._basedOn;
         if(!pw.length&&!inbound&&!fw.length) return based?React.createElement('div',{'data-testid':'ai-based-on',style:{margin:'8px 0 2px',fontSize:10.5,color:'#a09d98'}},based):null;
         return React.createElement('div',{role:'status','data-testid':'ai-postcheck-warning',style:{margin:'10px 0 4px',padding:'8px 12px',background:'#fffbeb',borderRadius:8,border:'1px solid #fcd34d',fontSize:12,color:'#92400e'}},
@@ -9316,18 +9358,54 @@ function ProtocolCard({lead, onUpd}) {
 // These show on the Calendar with the same kind/label as every other contract deadline.
 const _DEADLINE_LABELS = ['Inspection Deadline','Appraisal Deadline','Loan Deadline','Deposit Due','Contingency Deadline','Closing'];
 function LeadDeadlinesEditor({lead,onUpd}){
-  const rows = _normDeadlines(lead.contractDeadlines);
+  // Local rows so a parent re-render (or a stale leads-changed reload) cannot
+  // wipe a date the agent just typed. defaultValue inputs remounted from an
+  // older lead.contractDeadlines were the usual "it didn't stick until I retyped" cause,
+  // along with saving only on blur (the date picker can fire change after blur with a
+  // still-empty value). Save a complete date on change and on blur; ignore partial values.
+  const fromLead = _normDeadlines(lead.contractDeadlines);
+  const [rows,setRows]=useState(fromLead);
   const [label,setLabel]=useState('');const [date,setDate]=useState('');
-  const save = (next) => onUpd({...lead, contractDeadlines: next});
-  const add = () => { const iso=_normISODate(date); if(!iso) return; save([...rows,{label:(label||'').trim()||'Deadline', type:'', date:iso}]); setLabel(''); setDate(''); };
+  const rowsRef=React.useRef(rows); rowsRef.current=rows;
+  const leadRef=React.useRef(lead); leadRef.current=lead;
+  React.useEffect(()=>{
+    const sig=d=>(d.label||'')+'@'+(d.date||'');
+    const incoming=_normDeadlines(lead.contractDeadlines);
+    const pendStore=(typeof window!=='undefined' && window._PENDING_DEADLINES) || {};
+    const pending=pendStore[lead.id];
+    if(pending!=null){
+      const norm=_normDeadlines(pending);
+      if(norm.map(sig).join('|')===incoming.map(sig).join('|')){
+        delete pendStore[lead.id];
+        setRows(incoming);
+        return;
+      }
+      setRows(norm);
+      return;
+    }
+    setRows(incoming);
+  },[lead.id, fromLead.map(d=>(d.label||'')+'@'+(d.date||'')).join('|')]);
+  const save = (next) => {
+    setRows(next);
+    if(typeof window!=='undefined') window._PENDING_DEADLINES = {...(window._PENDING_DEADLINES||{}), [lead.id]: next};
+    onUpd({...(leadRef.current||lead), contractDeadlines: next});
+  };
+  const setRowDate = (i, raw) => {
+    const v=_normISODate(raw);
+    if(!v) return; // partial date (e.g. "2026-12") is not written
+    const cur=rowsRef.current;
+    if(v===(cur[i]&&cur[i].date)) return;
+    save(cur.map((x,j)=>j===i?{...x,date:v}:x));
+  };
+  const add = () => { const iso=_normISODate(date); if(!iso) return; save([...(rowsRef.current||[]),{label:(label||'').trim()||'Deadline', type:'', date:iso}]); setLabel(''); setDate(''); };
   const inp = {fontSize:12.5,padding:'5px 8px',border:'1px solid #e8e6e2',borderRadius:6,fontFamily:'inherit'};
   return React.createElement('div',{'data-testid':'contract-deadlines',style:{background:'white',border:'1px solid #e8e6e2',borderRadius:10,padding:'12px 16px',marginBottom:16}},
     React.createElement('div',{style:{fontSize:10,fontWeight:600,letterSpacing:'0.8px',textTransform:'uppercase',color:'#6b6760',marginBottom:8}},'Contract deadlines'),
     rows.length===0 && React.createElement('div',{style:{fontSize:12.5,color:'#a09d98',marginBottom:8}},'None yet. Add an inspection, appraisal, loan or closing date.'),
     ...rows.map((d,i)=>React.createElement('div',{key:i,style:{display:'flex',gap:8,alignItems:'center',marginBottom:6}},
-      React.createElement('input',{style:{...inp,flex:1},defaultValue:d.label||agKindLabel('contract', d.type),list:'ag-deadline-labels',onBlur:e=>{const v=e.target.value.trim(); if(v!==(d.label||agKindLabel('contract', d.type))) save(rows.map((x,j)=>j===i?{...x,label:v||'Deadline'}:x));}}),
-      React.createElement('input',{type:'date',style:inp,defaultValue:d.date,onBlur:e=>{const v=_normISODate(e.target.value); if(v&&v!==d.date) save(rows.map((x,j)=>j===i?{...x,date:v}:x));}}),
-      React.createElement('button',{title:'Remove',onClick:()=>save(rows.filter((_,j)=>j!==i)),style:{background:'none',border:'none',cursor:'pointer',color:'#6b6760',fontSize:14}},'✕')
+      React.createElement('input',{style:{...inp,flex:1},value:d.label||agKindLabel('contract', d.type),list:'ag-deadline-labels',onChange:e=>{const v=e.target.value; setRows(cur=>cur.map((x,j)=>j===i?{...x,label:v}:x));},onBlur:e=>{const v=e.target.value.trim(); const cur=rowsRef.current; const prev=(d.label||agKindLabel('contract', d.type)); if(v!==prev) save(cur.map((x,j)=>j===i?{...x,label:v||'Deadline'}:x));}}),
+      React.createElement('input',{type:'date','data-testid':'deadline-date-'+i,style:inp,value:d.date||'',onChange:e=>setRowDate(i,e.target.value),onBlur:e=>setRowDate(i,e.target.value)}),
+      React.createElement('button',{title:'Remove',onClick:()=>save((rowsRef.current||[]).filter((_,j)=>j!==i)),style:{background:'none',border:'none',cursor:'pointer',color:'#6b6760',fontSize:14}},'✕')
     )),
     React.createElement('datalist',{id:'ag-deadline-labels'},..._DEADLINE_LABELS.map(l=>React.createElement('option',{key:l,value:l}))),
     React.createElement('div',{style:{display:'flex',gap:8,alignItems:'center'}},
@@ -14075,8 +14153,15 @@ function App(){
       dbLoadLeads().then(data=>{
         if(data && data.length) {
           // AG-084: a Next Step save still in flight wins over the reloaded copy.
+          // Same for contract deadlines — a leads-changed reload must not overwrite a date just typed.
           const pend=window._PENDING_NEXT_STEP||{};
-          setLeads(Object.keys(pend).length ? data.map(l=>pend[l.id]!==undefined?{...l,nextStep:pend[l.id]}:l) : data);
+          const pendDL=window._PENDING_DEADLINES||{};
+          setLeads((Object.keys(pend).length||Object.keys(pendDL).length) ? data.map(l=>{
+            let x=l;
+            if(pend[l.id]!==undefined) x={...x,nextStep:pend[l.id]};
+            if(pendDL[l.id]!==undefined) x={...x,contractDeadlines:pendDL[l.id]};
+            return x;
+          }) : data);
           // Also refresh communications for the updated leads
           dbLoadCommunicationsBatch(data.map(l=>l.id)).then(commMap=>{
             setCommunications(commMap||{});
@@ -14148,10 +14233,13 @@ function App(){
       return saved;
     }));
     if(nsEdit){ window._PENDING_NEXT_STEP={...(window._PENDING_NEXT_STEP||{}),[u.id]:u.nextStep}; }
+    const dlEdit=u.contractDeadlines!==undefined;
+    if(dlEdit){ window._PENDING_DEADLINES={...(window._PENDING_DEADLINES||{}),[u.id]:_normDeadlines(u.contractDeadlines)}; }
     setSaving(true);
     try { await dbSaveLead(u, {withNextStep:nsEdit}); }
     finally {
       if(nsEdit && window._PENDING_NEXT_STEP){ delete window._PENDING_NEXT_STEP[u.id]; }
+      if(dlEdit && window._PENDING_DEADLINES){ delete window._PENDING_DEADLINES[u.id]; }
       setSaving(false);
     }
   };
