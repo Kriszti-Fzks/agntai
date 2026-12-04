@@ -1867,7 +1867,8 @@ function rememberDismissedLeadDate(leadId, dateISO, phrase){
 
 // AG-079: calendar + key dates for one lead, classified past/upcoming vs a local today string.
 function localTodayStr(d){
-  const x = d instanceof Date ? d : new Date();
+  // Duck-type Date: vm tests pass a Date from another realm, so instanceof can fail (AG-112).
+  const x = (d && typeof d.getFullYear === 'function' && typeof d.getMonth === 'function') ? d : new Date();
   return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0');
 }
 function formatMdY(iso){
@@ -1898,12 +1899,15 @@ function relativeDayLabel(iso, todayISO){
   const diff = daysBetweenLocal(t, iso);
   const s = String(iso).slice(0,10); const [y,m,d] = s.split('-').map(Number);
   const wd = _WEEKDAYS_LONG[new Date(y, m-1, d).getDay()];
-  if(diff===0) return 'TODAY';
+  if(diff===0) return 'today';
   if(diff===1) return 'tomorrow';
   if(diff===-1) return 'yesterday';
   if(diff<0) return Math.abs(diff)+' days ago';
-  if(diff<=6) return 'this '+wd+', in '+diff+' days';
-  if(diff<=13) return 'next '+wd+', in '+diff+' days';
+  // AG-113: "this" / "next" <weekday> follow the Mon–Sun week the date falls in, not "within 6 days".
+  // From Thu Dec 3, Wed Dec 9 (6 days, next week) is "next Wednesday", never "this Wednesday".
+  const wk = agWeekRanges(t);
+  if(s <= wk.thisEnd) return 'this '+wd+', in '+diff+' days';
+  if(s <= wk.nextEnd) return 'next '+wd+', in '+diff+' days';
   return 'in '+diff+' days';
 }
 // ── AG-093–104: ONE shared date helper set (Date detected, Today, Ask AI, the parser, drafts) ──
@@ -1919,7 +1923,22 @@ function agRelWords(iso, todayISO){
   return diff>0 ? 'in '+diff+' days' : Math.abs(diff)+' days ago';
 }
 // "Mon, Nov 30, 2026 (3 days ago)"
-function agDateWithRel(iso, todayISO){ return fmtDowDate(iso, {year:true})+' ('+agRelWords(iso, todayISO)+')'; }
+function agDateWithRel(iso, todayISO){ return fmtDowDate(iso, {year:true})+' ('+relativeDayLabel(iso, todayISO)+')'; }
+// AG-110/113: the relative words a draft may use for this date ("next Wednesday", "this week", "tomorrow"…).
+function agAllowedRelPhrases(iso, todayISO){
+  const t = todayISO || localTodayStr(new Date());
+  const s = String(iso||'').slice(0,10);
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(s)) return [];
+  const label = relativeDayLabel(s, t);
+  const out = [label];
+  const head = label.match(/^(today|tomorrow|yesterday|this \w+|next \w+)/i);
+  if(head) out.push(head[1]);
+  if(/^today$/i.test(label)) out.push('tonight');
+  const wk = agWeekRanges(t);
+  if(s >= t && s <= wk.thisEnd){ out.push('this week'); if(['Friday','Saturday','Sunday'].includes(agWeekdayLong(s))) out.push('this weekend'); }
+  if(s >= wk.nextStart && s <= wk.nextEnd){ out.push('next week'); if(['Friday','Saturday','Sunday'].includes(agWeekdayLong(s))) out.push('next weekend'); }
+  return out;
+}
 // "Overdue by 17 days" / "Due today" / null (future)
 function agOverdueLabel(iso, todayISO){
   if(!iso) return null;
@@ -1932,14 +1951,21 @@ function agOverdueLabel(iso, todayISO){
 // "next Friday" = the Friday of NEXT week (weeks run Mon–Sun). Ask AI gets this table so the
 // assistant and the parser always agree.
 function agWeekdayTable(todayISO){
-  const t = agISOToDate(todayISO || localTodayStr(new Date()));
+  const tISO = todayISO || localTodayStr(new Date());
+  const t = agISOToDate(tISO);
+  const wk = agWeekRanges(tISO);
   const order = [1,2,3,4,5,6,0];
   return order.map(dow => {
-    const th = localTodayStr(_weekdayDate(t, dow, 'this'));
-    const nx = localTodayStr(_weekdayDate(t, dow, 'next'));
+    // AG-113: "this Wednesday" = Wednesday of THIS Mon–Sun week (may already have passed);
+    // "next Wednesday" = Wednesday of NEXT week. Never call a next-week day "this".
+    const th = agAddDays(wk.thisStart, (dow + 6) % 7);
+    const nx = agAddDays(wk.nextStart, (dow + 6) % 7);
     const amb = agNextWeekdayAmbiguity(t, dow);
-    if(amb.ambiguous) return 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th)+'; next '+_WEEKDAYS_LONG[dow]+' = AMBIGUOUS ('+agAmbiguousFactLine('next '+_WEEKDAYS_LONG[dow], amb.choices)+') — ask: '+amb.confirmQuestion;
-    return 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th)+'; next '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(nx);
+    const thisBit = th < tISO ? 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th)+' (already passed this week)'
+                  : (th === tISO ? 'this '+_WEEKDAYS_LONG[dow]+' = today, '+fmtDowDate(th)
+                                 : 'this '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(th));
+    if(amb.ambiguous) return thisBit+'; next '+_WEEKDAYS_LONG[dow]+' = AMBIGUOUS ('+agAmbiguousFactLine('next '+_WEEKDAYS_LONG[dow], amb.choices)+') — ask: '+amb.confirmQuestion;
+    return thisBit+'; next '+_WEEKDAYS_LONG[dow]+' = '+fmtDowDate(nx);
   });
 }
 // Mon–Sun range of next week (and this week) for "next week" questions.
@@ -2130,7 +2156,8 @@ function agKindLabel(kind, sentence, phrase){
 function agDeadlineLabel(label){
   const l = String(label||'').trim();
   if(!l) return 'Deadline';
-  if(/(deadline|due|ends|closing|removal|expires?|expiry)\s*$/i.test(l)) return l;
+  if(/\bdeadline\b/i.test(l)) return l; // AG-114 cosmetic: never "… deadline Deadline"
+  if(/(due|ends|closing|removal|expires?|expiry)\s*$/i.test(l)) return l;
   return l+' Deadline';
 }
 
@@ -2185,8 +2212,8 @@ function resolvedDatesBlock(lead, todayDate){
 const AI_DATE_WORDING_RULES = `DATE WORDING RULES (AG-090/093):
 - Relative words in notes ("Friday", "next Tuesday", "this weekend") were written on an earlier day. Never copy them as-is. Use the RESOLVED date given (e.g. "Tue, Nov 17") or a relative word that is correct for TODAY.
 - Copy every date AND weekday exactly as the data gives it. Never work out a weekday or a year yourself. A date marked PAST stays in the past. A date marked "unknown" is not stated.
-- "this <weekday>" = the coming one within the next 6 days; "next <weekday>" = 7–13 days out, EXCEPT when FACTS marks "next <weekday>" as ambiguous (this week's coming day is only 1–3 days away). Then do not pick either date — ask the client to confirm, using the exact wording in FACTS.
-- A date 4 days away is "this Tuesday", never "next Tuesday". When in doubt, write the weekday with the date ("Tuesday, Nov 17").
+- "this <weekday>" / "next <weekday>" follow the WEEKDAY WORDS table and the relative wording next to each date in FACTS. They are the Mon–Sun week the date falls in: a Wednesday in NEXT week is "next Wednesday", even if it is only 4–6 days away. Never work out this/next yourself — copy the wording in FACTS (e.g. "next Wednesday, in 6 days").
+- When FACTS marks "next <weekday>" as ambiguous (this week's coming day is only 1–3 days away), do not pick either date — ask the client to confirm, using the exact wording in FACTS. When in doubt, write the weekday with the date ("Wednesday, Dec 9").
 - If a Next Step or task is marked TODAY, say it is today (e.g. "call today to schedule the listing consult"), not a future week. If it is marked OVERDUE, say it was due on that date.`;
 
 // Follow-up date (Add Lead "Follow-up date" is saved as a Follow-up scheduled task — AG-047).
@@ -2372,6 +2399,7 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   const fu = leadFollowUpInfo(lead, tISO);
   const due = leadDueInfo(lead, today);
   const allowed = new Set([tISO, agAddDays(tISO,1)]);
+  const realDates = new Set();
   const meetingDates = new Set();
   const basedOn = ['stage'];
   const L = [];
@@ -2453,9 +2481,24 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   if(String(lead.notes||'').trim()) basedOn.splice(1, 0, 'notes');
   try { const pl = leadPlaceNames(lead, txs); if(pl.length) L.push('- Places (copy exactly): '+pl.join(', ')); } catch(e) {}
   if(txs.length) basedOn.push('transaction');
+  // AG-110/113: relative wording the draft may copy, from dates that are actually on the record (not the default today/tomorrow padding).
+  leadFieldDates(lead).forEach(f => realDates.add(f.date));
+  dates.forEach(r => { if(r.dateISO && !r.ambiguous) realDates.add(r.dateISO); });
+  if(fu && fu.dateISO) realDates.add(fu.dateISO);
+  if(due && due.dateISO) realDates.add(due.dateISO);
+  try { buildCalendarItems([lead], txs).forEach(it => { if(it.date) realDates.add(String(it.date).slice(0,10)); }); } catch(e) {}
+  txs.forEach(tx => ['deposit_due_date','inspection_removal_date','appraisal_removal_date','loan_removal_date','close_date'].forEach(k => { if(tx[k]) realDates.add(String(tx[k]).slice(0,10)); }));
+  const allowedRel = new Set();
+  const relLines = [];
+  Array.from(realDates).sort().forEach(iso => {
+    const lab = relativeDayLabel(iso, tISO);
+    relLines.push(fmtDowDate(iso, {year:true})+' = '+lab);
+    agAllowedRelPhrases(iso, tISO).forEach(w => allowedRel.add(w.toLowerCase()));
+  });
+  if(relLines.length) L.push('- Relative wording (copy exactly, never substitute "this"/"next"/"this week"): '+relLines.join('; '));
   const text = 'FACTS (computed by the app from this lead\'s record — the ONLY dates, people and appointments you may mention):\n'+L.join('\n');
   const ambiguousDates = dates.filter(r => r.ambiguous).map(r => ({phrase: r.phrase, dateISOs: (r.choices||[]).map(c => c.dateISO || c), choices: r.choices, confirmQuestion: r.confirmQuestion}));
-  return {text, basedOn: Array.from(new Set(basedOn)), allowedDates: allowed, meetingDates, ambiguousDates, timelines: tl, referral: ref, contact, stage: lead.stage, advanced: leadIsAdvancedStage(lead), firstName: leadGreetingName(lead), leadId: lead.id, followUp: fu, due, todayISO: tISO};
+  return {text, basedOn: Array.from(new Set(basedOn)), allowedDates: allowed, meetingDates, ambiguousDates, allowedRel, timelines: tl, referral: ref, contact, stage: lead.stage, advanced: leadIsAdvancedStage(lead), firstName: leadGreetingName(lead), leadId: lead.id, followUp: fu, due, todayISO: tISO};
 }
 // ── AG-100/101/102: whole-book date digest + call priority, computed in code for Ask AI ──
 function buildBookDigest(leads, transactions, commsMap, todayISO){
@@ -2498,7 +2541,7 @@ function buildBookDigest(leads, transactions, commsMap, todayISO){
   // AG-107: every date sits in exactly ONE bucket, by the Mon–Sun week it falls in — this week (today → Sunday),
   // next week (Mon–Sun), later (the rest of the 3-week window). The tag is printed on each line.
   const bucketOf = (iso) => iso <= wk.thisEnd ? 'THIS WEEK' : (iso <= wk.nextEnd ? 'NEXT WEEK' : 'LATER');
-  const line = (x) => fmtDowDate(x.iso, {todayISO:t})+' — '+x.lead.name+' — '+x.label+' ('+agRelWords(x.iso, t)+'; '+bucketOf(x.iso)+(x.extra ? '; '+x.extra : '')+')';
+  const line = (x) => fmtDowDate(x.iso, {todayISO:t})+' — '+x.lead.name+' — '+x.label+' ('+relativeDayLabel(x.iso, t)+'; '+bucketOf(x.iso)+(x.extra ? '; '+x.extra : '')+')';
   const sorted = items.slice().sort((a,b) => a.iso.localeCompare(b.iso));
   const horizon = agAddDays(t, 21);
   const upcoming = sorted.filter(x => x.iso >= t && x.iso <= horizon).map(line);
@@ -2615,6 +2658,30 @@ function validateAiText(text, facts, opts){
       }
     }
   });
+
+  // AG-110/113: relative timing words must come from FACTS. "this week" is not a stand-in for an
+  // ambiguous "next Friday". "this Wednesday" is wrong when FACTS says "next Wednesday".
+  const allowedRel = new Set([...(facts.allowedRel||[])].map(x => String(x).toLowerCase()));
+  const _REL_TIME_RE = /\b((?:this|next)\s+(?:week|weekend|sunday|monday|tuesday|wednesday|thursday|friday|saturday)|tomorrow|tonight|today)\b/gi;
+  let rm; _REL_TIME_RE.lastIndex = 0;
+  const seenRel = new Set();
+  while((rm = _REL_TIME_RE.exec(text))){
+    const phrase = rm[0].toLowerCase();
+    if(seenRel.has(phrase)) continue; seenRel.add(phrase);
+    if(allowedRel.has(phrase)) continue;
+    // A draft that already names BOTH sides of an ambiguous date may still mention the week; that's ok only
+    // when it named both dates. Otherwise flag it.
+    const namedBoth = (facts.ambiguousDates||[]).some(a => (a.dateISOs||[]).filter(iso => {
+      const s = String(iso).slice(0,10); const [y,m,d] = s.split('-').map(Number);
+      const mon = ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
+      return new RegExp('\\b(?:'+mon+'|'+mon.slice(0,3)+')\\.?\\s+'+d+'\\b','i').test(text);
+    }).length >= 2);
+    if(namedBoth) continue;
+    const hint = (facts.ambiguousDates||[]).length
+      ? ' — a date is still unconfirmed; ask which of the two dates, naming both, or leave the timing open'
+      : ' — use the wording in FACTS, or the weekday with the date';
+    issues.push({type:'relative', detail: '"'+rm[0]+'" is not in FACTS'+hint});
+  }
   _VAL_APPT_RE.lastIndex = 0;
   while((m = _VAL_APPT_RE.exec(text))){
     const phrase = m[1];
@@ -3069,23 +3136,37 @@ function generateUniqueEmail(email) {
 // the API key server-side. Requires a logged-in Supabase session.
 const ANTHROPIC_PROXY_URL = `${SUPABASE_URL}/functions/v1/hyper-endpoint`;
 
-async function callAnthropic(body) {
+async function callAnthropic(body, opts={}) {
   const { data: { session } } = await db.auth.getSession();
   if (!session) throw new Error('Not logged in');
-  const res = await fetch(ANTHROPIC_PROXY_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${session.access_token}`,
-      'apikey': SUPABASE_KEY,
-    },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error?.message || 'API error');
+  const timeoutMs = opts.timeoutMs == null ? 45000 : opts.timeoutMs;
+  const ctrl = typeof AbortController==='function' ? new AbortController() : null;
+  let timer = null;
+  if(ctrl && timeoutMs > 0) timer = setTimeout(() => { try { ctrl.abort(); } catch(e) {} }, timeoutMs);
+  try {
+    const res = await fetch(ANTHROPIC_PROXY_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${session.access_token}`,
+        'apikey': SUPABASE_KEY,
+      },
+      body: JSON.stringify(body),
+      signal: ctrl ? ctrl.signal : undefined,
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error?.message || 'API error');
+    }
+    return { res, data };
+  } catch(e) {
+    if(e && (e.name==='AbortError' || e.code==='timeout' || /aborted|timeout/i.test(String(e.message||'')))){
+      const err = new Error('timeout'); err.code = 'timeout'; throw err;
+    }
+    throw e;
+  } finally {
+    if(timer) clearTimeout(timer);
   }
-  return { res, data };
 }
 
 // ── DAILY AI ACTION LIMIT (20 per user per day for free beta) ──
@@ -3098,7 +3179,7 @@ async function checkAIActionLimit() {
   let session = null;
   try { ({ data: { session } } = await db.auth.getSession()); } catch(e) {}
   if (!session) return true;
-  const today = new Date().toISOString().split('T')[0];
+  const today = localTodayStr(new Date());
   let row = null;
   try {
     const { data, error } = await db.from('ai_action_limits')
@@ -4469,7 +4550,7 @@ function buildProtocolContext(lead, protocol, commHistory) {
     priority: step.priority,
     draft,
     fallback: step.fallbackIfNoResponse,
-    dueDate: dueDate.toISOString().slice(0,10),
+    dueDate: localTodayStr(dueDate),
     daysUntilDue,
     isOverdue,
     isDueToday,
@@ -4995,12 +5076,18 @@ OUTPUT FORMAT — respond with ONLY this JSON, no other text:
   "call_script": "Short phone script, one line each:\\nOPENER: [what to say first 5 seconds]\\nWHY I'M CALLING: [specific reason from FACTS]\\nKEY QUESTION: [one question]\\nIF BUSY: [one line]\\nCLOSE: [next step]"
 }`;
 
+  // AG-115: one 45s budget for the whole write (including any one-time fix-up). The regenerate
+  // step runs at most once, and is skipped if the budget is nearly gone, so the spinner always ends.
+  const _deadline = Date.now() + 45000;
+  let _regenTried = false;
   const runOnce = async (p, tokens) => {
+    const left = _deadline - Date.now();
+    if(left < 2000){ const err = new Error('timeout'); err.code = 'timeout'; throw err; }
     const { data } = await callAnthropic({
       model: 'claude-haiku-4-5-20251001',
       max_tokens: tokens,
       messages: [{ role: 'user', content: p }],
-    });
+    }, {timeoutMs: left});
     const raw = (data && data.content && data.content[0] && data.content[0].text) ? data.content[0].text.trim() : '';
     const parsed = parseAiWriteJson(raw) || {};
     parsed._stop = data && data.stop_reason;
@@ -5010,7 +5097,7 @@ OUTPUT FORMAT — respond with ONLY this JSON, no other text:
   await checkAIActionLimit();
   let content = await runOnce(prompt, 4000);
   // If the email body is missing (truncated JSON, wrong key, or empty), retry email-only once.
-  if(!(content.email_body||'').trim()){
+  if(!(content.email_body||'').trim() && (_deadline - Date.now()) > 8000){
     const emailOnly = `Rewrite ONLY the email for this same lead. Return ONLY JSON, no markdown:
 {"email_subject":"Short compelling subject","email_body":"Professional but warm email, 3-4 short paragraphs, clear call to action, end with the agent signature."}
 
@@ -5018,7 +5105,6 @@ Lead: ${ctx.name}. Notes: ${(ctx.notes||'').slice(0,500)}. Next step: ${ctx.prev
 ${AI_SIGNATURE_RULES()}
 ${AI_FACT_RULES}`;
     try {
-      await checkAIActionLimit();
       const retry = await runOnce(emailOnly, 2000);
       if((retry.email_body||'').trim()){
         content.email_body = retry.email_body;
@@ -5033,7 +5119,8 @@ ${AI_FACT_RULES}`;
   const _F = ['text','email_subject','email_body','call_script'];
   const _vOpts = {leadName: lead.name, sourceText: (lead.notes||'')+' '+(lead.nextStep||'')};
   let issues = validateAiFields(content, _F, facts, _vOpts);
-  if(issues.length){
+  if(issues.length && !_regenTried && (_deadline - Date.now()) > 8000){
+    _regenTried = true;
     console.warn('[AG-093–104] AI Write facts check failed, regenerating once', issues);
     try {
       // automatic fix-up: not counted as a separate AI action (ai_action_limits untouched)
@@ -6420,7 +6507,7 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
     // AG-053: always clear the spinner; time out after 60s; show an error message.
     setAiError(p=>{const n={...p};delete n[t.id];return n;});
     try{
-      const timeout=new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),60000));
+      const timeout=new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),45000));
       const content=await Promise.race([generateAIContent(lead,t,leadTx),timeout]);
       // AG-099: the card may have moved to a new id while writing — store the draft on the open one
       if(_openRef.current && _openRef.current.leadId===t.leadId && _openRef.current.id!==t.id) t={...t, id:_openRef.current.id};
@@ -6441,7 +6528,7 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       } else setAiError(p=>({...p,[t.id]:"Couldn't write this message right now. Please try again in a moment."}));
     }catch(e){
       const msg=e&&e.message&&e.message.includes('beta limit')?e.message
-        :e&&e.message==='timeout'?'The AI is taking too long. Please try again.'
+        :e&&(e.message==='timeout'||e.code==='timeout')?'The AI took too long (over 45 seconds). Please try again.'
         :"Couldn't write this message right now. Please try again in a moment.";
       console.error('[AI Write] failed',e);
       setAiError(p=>({...p,[t.id]:msg}));
@@ -8762,7 +8849,7 @@ function AppointmentForm({lead, onUpd, onClose}){
         style:{...inp,color:ad?'#1a1916':'#a09d98',display:'block'},
         type:'date',
         value:ad,
-        min:new Date().toISOString().slice(0,10),
+        min:localTodayStr(new Date()),
         onChange:e=>{setAd(e.target.value);}
       }),
       !ad&&React.createElement('div',{style:{fontSize:11,color:'#a09d98',marginTop:4}},'👆 Tap above to pick a date')
@@ -9078,7 +9165,7 @@ function ProtocolCard({lead, onUpd}) {
         protocolStartedAt: lead.protocolStartedAt,
       };
     }
-    onUpd({...lead, ...nextProtocolFields, lastContact: new Date().toISOString().slice(0,10)});
+    onUpd({...lead, ...nextProtocolFields, lastContact: localTodayStr(new Date())});
     setLogging(false);
   };
 
@@ -9445,8 +9532,14 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
   }
 
   return React.createElement('div',{className:'dp2'},
-    React.createElement('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:0}},
+    React.createElement('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:0,gap:8,flexWrap:'wrap'}},
     React.createElement('button',{className:'bk',style:{marginBottom:0},onClick:onBack},'← Back to CRM'),
+    onAskAI && React.createElement('button',{
+      'data-testid':'lead-ask-ai',
+      title:'Ask AI about '+lead.name,
+      style:{marginLeft:'auto',display:'inline-flex',alignItems:'center',gap:6,background:'#1a6b4a',color:'white',border:'none',borderRadius:7,padding:'7px 14px',fontSize:13,fontWeight:600,cursor:'pointer',fontFamily:'inherit'},
+      onClick:()=>onAskAI(lead, 'Help me with '+lead.name+' ('+lead.type+', '+lead.stage+').')
+    },'✨ Ask AI for help'),
     React.createElement('button',{
       // AG-024: low-key link style; still asks to confirm (type the word DELETE)
       title:'Delete this lead',
@@ -9936,7 +10029,7 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
         aP?React.createElement('div',{className:'af'},
           React.createElement('input',{className:'ai',placeholder:'Listing URL — Zillow, Redfin, MLS... (required)',value:pu,onChange:e=>setPu(e.target.value)}),
           React.createElement('input',{className:'ai',placeholder:'Quick note (optional) — e.g. too small, great yard',value:pn,onChange:e=>setPn(e.target.value)}),
-          React.createElement('div',{className:'ea'},React.createElement('button',{className:'bs',onClick:()=>{if(!pu.trim())return;onUpd({...lead,propertiesShared:[...lead.propertiesShared,{id:Date.now().toString(),address:pu,listingUrl:pu,dateShared:new Date().toISOString().slice(0,10),notes:pn||undefined}]});setPu('');setPn('');setAP(false);}},'Add'),React.createElement('button',{className:'bc',onClick:()=>setAP(false)},'Cancel')))
+          React.createElement('div',{className:'ea'},React.createElement('button',{className:'bs',onClick:()=>{if(!pu.trim())return;onUpd({...lead,propertiesShared:[...lead.propertiesShared,{id:Date.now().toString(),address:pu,listingUrl:pu,dateShared:localTodayStr(new Date()),notes:pn||undefined}]});setPu('');setPn('');setAP(false);}},'Add'),React.createElement('button',{className:'bc',onClick:()=>setAP(false)},'Cancel')))
         :React.createElement('button',{className:'ab',onClick:()=>setAP(true)},'+ Add Property')
       )}),
       React.createElement(Sec,{title:'Interested Properties',ic:'❤️',ch:React.createElement(React.Fragment,null,
@@ -9952,7 +10045,7 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
         aT?React.createElement('div',{className:'af'},
           React.createElement('input',{className:'ai',placeholder:'Listing URL — Zillow, Redfin, MLS... (required)',value:tu,onChange:e=>setTu(e.target.value)}),
           React.createElement('input',{className:'ai',placeholder:'Quick note (optional) — e.g. loved it, too small, wrong area',value:tn,onChange:e=>setTn(e.target.value)}),
-          React.createElement('div',{className:'ea'},React.createElement('button',{className:'bs',onClick:()=>{if(!tu.trim())return;onUpd({...lead,touredProperties:[...(lead.touredProperties||[]),{id:Date.now().toString(),address:tu,listingUrl:tu,date:new Date().toISOString().slice(0,10),notes:tn||undefined}]});setTu('');setTn('');setAT(false);}},'Add'),React.createElement('button',{className:'bc',onClick:()=>setAT(false)},'Cancel')))
+          React.createElement('div',{className:'ea'},React.createElement('button',{className:'bs',onClick:()=>{if(!tu.trim())return;onUpd({...lead,touredProperties:[...(lead.touredProperties||[]),{id:Date.now().toString(),address:tu,listingUrl:tu,date:localTodayStr(new Date()),notes:tn||undefined}]});setTu('');setTn('');setAT(false);}},'Add'),React.createElement('button',{className:'bc',onClick:()=>setAT(false)},'Cancel')))
         :React.createElement('button',{className:'ab',onClick:()=>setAT(true)},'+ Add Property')
       )}),
       React.createElement('div',{className:'dfw'},React.createElement(Sec,{title:'Agreements & Documents',ic:'📄',ch:
@@ -10001,7 +10094,7 @@ function DocumentsSection({lead, onUpd}) {
       type: file.type,
       size: file.size,
       storagePath: result.path,
-      uploadedAt: new Date().toISOString().slice(0,10),
+      uploadedAt: localTodayStr(new Date()),
     };
     const newDocs = [...docs, newDoc];
     await saveDocs(newDocs);
@@ -10138,7 +10231,7 @@ function CalView({leads,transactions,onSel,onTaskAction,user,db:calDb,onOpenHous
   for(let i=fd-1;i>=0;i--)cells.push({date:new Date(yr,mo-1,dip-i),tm:false});
   for(let d=1;d<=dim;d++)cells.push({date:new Date(yr,mo,d),tm:true});
   const rem=42-cells.length;for(let d=1;d<=rem;d++)cells.push({date:new Date(yr,mo+1,d),tm:false});
-  const ts=d=>d.toISOString().slice(0,10);
+  const ts=d=>localTodayStr(d); // AG-112: never toISOString().slice(0,10) — after 4pm Pacific that is tomorrow in UTC
   const isT=d=>ts(d)===ts(today);
   const upc=useMemo(()=>{
     const t=ts(today);const f=new Date(today);f.setDate(f.getDate()+30);
@@ -10445,7 +10538,7 @@ function AuthPage({onAuth}){
       // Create initial AI action limit record
       await db.from('ai_action_limits').insert({
         user_id:r.data.user.id,
-        date:new Date().toISOString().split('T')[0],
+        date:localTodayStr(new Date()),
         count:0
       });
       // Send admin notification (non-blocking)
@@ -11134,7 +11227,7 @@ function TransactionView({leads, user, startWithLead, onStartDone, onUpdate}) {
       appraisalRemovalDate: sel.appraisal_removal_date,
       loanRemovalDate: sel.loan_removal_date,
       possessionDate: sel.possession_date,
-      today: new Date().toISOString().split('T')[0],
+      today: localTodayStr(new Date()),
       notes: sel.notes
     };
 
@@ -11804,6 +11897,22 @@ function Sidebar({view,sv,onSignOut,agentEmail,onProfile,collapsed,onExport}){
 
 
 // ── AI ASSISTANT ──────────────────────────────────────────────────────────────
+// AG-115: one-line book entry for the lead-scoped Ask AI chat (the focus lead still gets the full record).
+function compactLeadBookLine(lead, comms, todayISO){
+  const t = todayISO || localTodayStr(new Date());
+  const tDate = agISOToDate(t);
+  const bits = [lead.name+' [id:'+lead.id+']', (lead.type||'')+' · '+(lead.stage||'')];
+  const last = lead.lastContact || ((comms||[])[0] && ((comms[0].createdAt)||(comms[0].sentAt)));
+  if(last){ const iso = String(last).slice(0,10); if(/^\d{4}-\d{2}-\d{2}/.test(iso)) bits.push('last contact '+agDateWithRel(iso, t)); }
+  else bits.push('no last contact');
+  if(lead.nextStep) bits.push('next: '+String(lead.nextStep).trim().slice(0,70));
+  try {
+    const fu = leadFollowUpInfo(lead, t); if(fu) bits.push('follow-up '+agDateWithRel(fu.dateISO, t));
+    const du = leadDueInfo(lead, tDate); if(du) bits.push((du.kind==='overdue'?'OVERDUE: ':'DUE TODAY: ')+du.text);
+    leadFieldDates(lead).forEach(f => bits.push(f.label+' '+agDateWithRel(f.date, t)));
+  } catch(e) {}
+  return bits.join(' · ');
+}
 function AIAssistantView({leads, transactions, communications, onGoToLead, dataReady}) {
   const {useState, useEffect, useRef, useMemo} = React;
   // AG-052: full book, used only for general (non-lead) conversations.
@@ -12120,7 +12229,7 @@ function AIAssistantView({leads, transactions, communications, onGoToLead, dataR
     const transactions = allTransactions;
     const _sig = getAgentSignature();
     const d = new Date();
-    const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const today = localTodayStr(d);
     const todayDate = d;
     const fmtCommDate = (iso) => {
       if(!iso) return 'unknown';
@@ -12135,7 +12244,7 @@ function AIAssistantView({leads, transactions, communications, onGoToLead, dataR
       return dayStr + ` (${days}d ago)`;
     };
 
-    const leadSummaries = leads.map(l => {
+    const _fullLeadSummary = (l) => {
       // Infer lastContact from most recent communication if lead.lastContact is not set
       const comms = (commsMap[l.id]||[]).slice(0, 10);
       const lastContactDate = l.lastContact || (comms.length > 0 ? comms[0].createdAt || comms[0].sentAt : null);
@@ -12172,7 +12281,16 @@ function AIAssistantView({leads, transactions, communications, onGoToLead, dataR
         (focusLead && l.id===focusLead.id) ? buildLeadFacts(l, transactions, commsMap[l.id]||[], todayDate).text : null,
         (l.completedSteps||[]).length>0?'Completed steps: '+(l.completedSteps||[]).join(', '):null,
       ].filter(Boolean).join('\n    ');
-    }).join('\n\n  ');
+    };
+    // AG-115: in a lead-scoped chat the other leads are one-liners (KEY DATES still covers the whole book).
+    const leadSummaries = (focusLead
+      ? [_fullLeadSummary(focusLead)].concat(
+          leads.some(l => l.id!==focusLead.id)
+            ? ['OTHER LEADS (compact — name, stage, last contact and key dates; use KEY DATES below for the whole book):\n'+leads.filter(l => l.id!==focusLead.id).map(l => '  • '+compactLeadBookLine(l, commsMap[l.id]||[], today)).join('\n')]
+            : []
+        )
+      : leads.map(_fullLeadSummary)
+    ).join('\n\n  ');
     // AG-100/101/102: whole-book digest worked out in code — one call order, every key date, Today's counts
     const _dg = (()=>{ try { return buildBookDigest(leads, transactions, commsMap, today); } catch(e){ console.warn('[AG-100] digest failed', e); return null; } })();
     const _tc = todayCountsLine();
@@ -12379,9 +12497,13 @@ This format is required so the app can extract just the message for sending. If 
         const reply = data.content?.[0]?.text?.trim() || 'Sorry, I had trouble with that. Try again?';
         setMessages(prev=>[...prev, {role:'assistant', content:reply}]);
       } catch(e) {
-        setMessages(prev=>[...prev, {role:'assistant', content:'Connection error — please try again.'}]);
+        const msg = (e && (e.code==='timeout' || e.message==='timeout'))
+          ? 'The AI took too long (over 45 seconds). Please try again.'
+          : 'Connection error — please try again.';
+        setMessages(prev=>[...prev, {role:'assistant', content:msg}]);
+      } finally {
+        setLoading(false);
       }
-      setLoading(false);
     })();
   },[messages, loading, systemContext]);
 
@@ -12427,9 +12549,13 @@ This format is required so the app can extract just the message for sending. If 
       const reply = data.content?.[0]?.text?.trim() || 'Sorry, I had trouble with that. Try again?';
       setMessages(prev=>[...prev, {role:'assistant', content:reply}]);
     } catch(e) {
-      setMessages(prev=>[...prev, {role:'assistant', content:'Connection error — please try again.'}]);
+      const msg = (e && (e.code==='timeout' || e.message==='timeout'))
+        ? 'The AI took too long (over 45 seconds). Please try again.'
+        : 'Connection error — please try again.';
+      setMessages(prev=>[...prev, {role:'assistant', content:msg}]);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
     setTimeout(()=>inputRef.current?.focus(), 100);
   };
 
