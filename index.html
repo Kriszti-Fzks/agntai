@@ -941,6 +941,18 @@ async function storageGetBase64(path) {
 // when they are missing. null = not known yet, true = columns exist, false = they don't.
 const _LEAD_NEW_COLS = ['notes_updated_at','next_step_updated_at','follow_up_date','lease_end','referrer','contract_deadlines'];
 function leadColsReady(){ try { return window._LEAD_COLS_OK === true; } catch(e) { return false; } }
+// AG-128: leads.city is a SEPARATE optional column (needs approval: supabase/proposed/20261208000000_lead_city.sql).
+// Detected on load like the fields above; until it exists nothing about city is shown, read or sent.
+function leadCityReady(){ try { return window._LEAD_CITY_OK === true; } catch(e) { return false; } }
+function _noteLeadCityFromRows(rows){ if(rows && rows.length){ window._LEAD_CITY_OK = ('city' in rows[0]); } }
+async function _probeLeadCity(){
+  try {
+    const { error } = await db.from('leads').select('city').limit(1);
+    if(!error) window._LEAD_CITY_OK = true;
+    else if(_isMissingColumnError(error)) window._LEAD_CITY_OK = false;
+  } catch(e) {}
+  return leadCityReady();
+}
 function _isMissingColumnError(err){
   if(!err) return false;
   const msg = String(err.message||err.details||'');
@@ -980,8 +992,9 @@ async function dbLoadLeads() {
   if(!user) return [];
   const { data, error } = await db.from('leads').select('*').eq('agent_id', user.id).order('created_at', { ascending: false });
   if (error) { console.error('Load error:', error); return []; }
-  _noteLeadColsFromRows(data);
+  _noteLeadColsFromRows(data); _noteLeadCityFromRows(data);
   if(!data.length && window._LEAD_COLS_OK == null) await _probeLeadCols();
+  if(!data.length && window._LEAD_CITY_OK == null) await _probeLeadCity();
   const rows = data.map(r => ({
     id: r.id, name: r.name, phone: r.phone||'', email: r.email||'',
     source: (r.source==='Lead Generation'?'Lead Gen':r.source)||'Other', type: r.type||'Buyer', stage: r.stage||'New',
@@ -1000,6 +1013,7 @@ async function dbLoadLeads() {
     isDemo: r.is_demo||false,
     createdAt: r.created_at||null, // AG-094/097: anchor for relative dates in notes / Next Step (read-only)
     ..._leadStructuredFromRow(r),
+    ...(('city' in r) ? {city: r.city||''} : {}),
   }));
   rows.forEach((r, i) => { rows[i] = healStaleNextStep(r); _trackLoadedLeadText(rows[i]); }); // AG-106: heal before tracking, so it is not seen as an edit
   try { window._AGNTAI_LEAD_NAMES = rows.map(x => x.name).filter(Boolean); } catch(e) {} // AG-093–104 validator: other leads' names
@@ -1028,6 +1042,7 @@ async function dbLoadLead(leadId) {
     isDemo: r.is_demo||false,
     createdAt: r.created_at||null,
     ..._leadStructuredFromRow(r),
+    ...(('city' in r) ? {city: r.city||''} : {}),
   });
 }
 
@@ -1070,14 +1085,19 @@ async function dbSaveLead(lead, opts={}) {
     if(changed.notes) put('notes_updated_at', nowISO);
     if(changed.nextStep) put('next_step_updated_at', nowISO);
   }
+  let cityCol = false;
+  if(leadCityReady() && lead.city !== undefined){ row.city = String(lead.city||'').trim() || null; cityCol = true; } // AG-128
   let { error } = await db.from('leads').upsert(row);
-  if(error && sentCols.length && _isMissingColumnError(error)){
-    // the columns turned out not to exist: remember that, drop them, save the old way
-    window._LEAD_COLS_OK = false;
-    sentCols.forEach(c => { delete row[c]; });
+  for(let i = 0; i < 2 && error && _isMissingColumnError(error); i++){
+    // a column turned out not to exist: remember that, drop it, save the old way
+    const msg = String(error.message||error.details||'');
+    if(cityCol && ('city' in row) && (/city/i.test(msg) || !sentCols.length)){ window._LEAD_CITY_OK = false; delete row.city; cityCol = false; }
+    else if(sentCols.some(c => c in row)){ window._LEAD_COLS_OK = false; sentCols.forEach(c => { delete row[c]; }); }
+    else break;
     ({ error } = await db.from('leads').upsert(row));
   }
-  if (error) console.error('Save error:', error.message);
+  if (error){ console.error('Save error:', error.message); return false; }
+  return true; // AG-118: the caller can show "Saved" only when the row really saved
 }
 
 async function dbDeleteLead(id) {
@@ -1753,6 +1773,20 @@ function csvEscape(v){
 function toCsv(headers, rows){
   return [headers, ...(rows||[])].map(r => (r||[]).map(csvEscape).join(',')).join('\r\n');
 }
+// AG-117: ONE lead export for both Export buttons. Leads are the app's own shape (lastContact, followUpDate, ...).
+const LEAD_CSV_HEADERS = ['Name','Email','Phone','Type','Stage','Source','Tags','Notes','Last Contact','Follow-up Date','Lease End','Referrer','Contract Deadlines'];
+function leadCsvRow(l){
+  const day = v => { const t = String(v||'').slice(0,10); return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : String(v||''); };
+  let fu = ''; try { const f = leadFollowUpInfo(l); fu = f ? f.dateISO : ''; } catch(e) {}
+  const dl = _normDeadlines(l.contractDeadlines).map(d => (d.label || agKindLabel('contract', d.type) || 'Deadline')+': '+d.date).join('; ');
+  return [l.name||'', l.email||'', l.phone||'', l.type||'', l.stage||'', l.source||'', (l.tags||[]).join('; '), l.notes||'', day(l.lastContact), fu, _normISODate(l.leaseEnd), l.referrer||'', dl];
+}
+function leadsToCsv(leads){ return toCsv(LEAD_CSV_HEADERS, (leads||[]).map(leadCsvRow)); }
+// a raw `leads` table row → the app's lead shape (what the sidebar export reads; it used to read l.lastContact off the raw row = always empty)
+function leadFromDbRowForExport(r){
+  return {name:r.name, email:r.email, phone:r.phone, type:r.type, stage:r.stage, source:r.source, tags:r.tags||[], notes:r.notes||'',
+    lastContact:r.last_contact||'', scheduledTasks:r.scheduled_tasks||[], ..._leadStructuredFromRow(r)};
+}
 function parseCsvLine(line){
   const out = [];
   let cur = '', i = 0, inQ = false;
@@ -2214,6 +2248,7 @@ const AI_DATE_WORDING_RULES = `DATE WORDING RULES (AG-090/093):
 - Copy every date AND weekday exactly as the data gives it. Never work out a weekday or a year yourself. A date marked PAST stays in the past. A date marked "unknown" is not stated.
 - "this <weekday>" / "next <weekday>" follow the WEEKDAY WORDS table and the relative wording next to each date in FACTS. They are the Mon–Sun week the date falls in: a Wednesday in NEXT week is "next Wednesday", even if it is only 4–6 days away. Never work out this/next yourself — copy the wording in FACTS (e.g. "next Wednesday, in 6 days").
 - When FACTS marks "next <weekday>" as ambiguous (this week's coming day is only 1–3 days away), do not pick either date — ask the client to confirm, using the exact wording in FACTS. When in doubt, write the weekday with the date ("Wednesday, Dec 9").
+- A time period in the notes ("this weekend", "next week") counts from the day the note was written. FACTS says "PASSED TIME PERIOD" once it is over: never ask about it or offer it as upcoming — ask whether they are still available and for new times.
 - If a Next Step or task is marked TODAY, say it is today (e.g. "call today to schedule the listing consult"), not a future week. If it is marked OVERDUE, say it was due on that date.`;
 
 // Follow-up date (Add Lead "Follow-up date" is saved as a Follow-up scheduled task — AG-047).
@@ -2289,6 +2324,21 @@ function leadWithFollowUp(lead, iso){
   return out;
 }
 
+// AG-124: a step of a SAVED, started protocol that is due today / overdue (local dates). Same function for Today and the lead page.
+function leadProtocolDue(lead, todayDate, comms){
+  try {
+    if(!lead || ['Closed','Nurture'].includes(lead.stage) || !lead.activeProtocolId || !lead.protocolStartedAt) return null;
+    const protocol = getProtocolById(lead.activeProtocolId); if(!protocol) return null;
+    const r = getNextProtocolStep(lead, protocol, comms||[]); if(!r || r.stepAlreadyDone) return null;
+    const tISO = localTodayStr(todayDate || new Date()), dueISO = localTodayStr(r.dueDate);
+    const diff = daysBetweenLocal(dueISO, tISO); // >0 = days late
+    const what = 'Protocol step "'+(r.step.timingLabel||r.step.objective||'next step')+'"';
+    if(diff===0) return {kind:'today', days:0, dateISO:tISO, text: what+' is due today'};
+    const lc = lead.lastContact ? String(lead.lastContact).slice(0,10) : null;
+    if(diff>0 && diff<=45 && (!lc || lc < dueISO)) return {kind:'overdue', days:diff, dateISO:dueISO, text: what+' was due '+fmtDowDate(dueISO)+' — overdue by '+diff+' day'+(diff===1?'':'s')};
+  } catch(e) {}
+  return null;
+}
 // AG-089 + AG-097: is this lead due today or OVERDUE? Returns {kind:'today'|'overdue', days, dateISO, text} or null.
 function leadDueInfo(lead, todayDate){
   if(!lead) return null;
@@ -2307,6 +2357,8 @@ function leadDueInfo(lead, todayDate){
   if(fu && fu.dateISO===tISO) return {kind:'today', days:0, dateISO:tISO, text:'Follow-up date is today'};
   const ns = resolveLeadDates(lead, today).filter(r => r.field==='nextStep' && r.dateISO && r.kind!=='past-event');
   if(ns.some(r => r.dateISO===tISO)) return {kind:'today', days:0, dateISO:tISO, text:'Next Step is due today'};
+  const _pd = (fu && !fu.past) ? null : leadProtocolDue(lead, today, []); // AG-124: a saved protocol step due today (a planned future follow-up still waits)
+  if(_pd && _pd.kind==='today') return _pd;
   // Overdue (within 45 days): the agent's Next Step date, or a follow-up date, has passed with nothing newer planned.
   const nothingAhead = !(fu && !fu.past) && !ns.some(r => r.dateISO > tISO);
   if(nothingAhead){
@@ -2315,6 +2367,7 @@ function leadDueInfo(lead, todayDate){
     ns.filter(r => r.dateISO < tISO).forEach(r => cands.push({dateISO:r.dateISO, what:'Next Step "'+String(lead.nextStep||'').trim().slice(0,70)+'"'}));
     if(fu && fu.past) cands.push({dateISO:fu.dateISO, what:'Follow-up date'});
     open.filter(t => String(t.dueDate).slice(0,10) < tISO && /^(follow[- ]?up|call|text|email)$/i.test(String(t.type||''))).forEach(t => cands.push({dateISO:String(t.dueDate).slice(0,10), what:(t.label||t.type)}));
+    if(_pd && _pd.kind==='overdue') cands.push({dateISO:_pd.dateISO, what:'Protocol step'});
     const c = cands.filter(x => daysBetweenLocal(x.dateISO, tISO) <= 45 && (!lastContactISO || lastContactISO < x.dateISO)).sort((a,b)=>b.dateISO.localeCompare(a.dateISO))[0];
     if(c){
       const days = daysBetweenLocal(c.dateISO, tISO);
@@ -2322,6 +2375,22 @@ function leadDueInfo(lead, todayDate){
     }
   }
   return null;
+}
+// AG-124: ONE rule for the lead page's "Due Today" / "Overdue" chip and for Today's list. The chip says Due Today /
+// Overdue only for what Today lists: leadDueInfo (shared by both), or a protocol step Today also lists. Closed/Nurture
+// leads are never on Today, so never "due" here; a follow-up wait wins, as on Today.
+function leadTimingState(lead, pCtx, todayDate){
+  const d = todayDate || new Date();
+  const wait = leadFollowUpHold(lead, d, []);
+  if(wait) return {state:'wait', dateISO: wait.dateISO};
+  const du = leadDueInfo(lead, d);
+  if(du) return {state: du.kind, days: du.days, text: du.text};
+  if(!lead || ['Closed','Nurture'].includes(lead.stage) || !pCtx) return {state:'upcoming'};
+  let listed = null; try { listed = window._TODAY_LISTED; } catch(e) {} // lead ids on Today right now (set by Today)
+  const onToday = !listed || listed.has(lead.id);
+  if(pCtx.isOverdue && onToday && -pCtx.daysUntilDue <= 45) return {state:'overdue', days: -pCtx.daysUntilDue};
+  if(pCtx.isDueToday && onToday) return {state:'today', days:0};
+  return {state:'upcoming'};
 }
 // AG-089 (kept API): short reason when due TODAY, else null.
 function leadDueTodayReason(lead, todayDate){
@@ -2389,6 +2458,30 @@ function referralPromptLine(lead, contact){
 
 // ── AI fix 1: STRUCTURED FACTS — a labeled list built only from data the app already stores ──
 // Returns {text, basedOn[], allowedDates:Set<iso>, meetingDates:Set<iso>, timelines[], referral, contact, stage, firstName}
+// AG-125: "this weekend" / "next week" in a note mean the period around the day the note was WRITTEN (the same anchor as
+// every other relative word: notes_updated_at → this browser's record → created_at). Once that period is over, it is in the past.
+function leadRelativePeriods(lead, todayDate){
+  const out = [];
+  if(!lead) return out;
+  const tISO = localTodayStr(todayDate ? new Date(todayDate) : new Date());
+  [['notes','notes'],['nextStep','Next step']].forEach(([field, src]) => {
+    const text = String(lead[field]||'');
+    if(!text.trim()) return;
+    const anchorISO = leadTextAnchorISO(lead, field);
+    if(!anchorISO) return;
+    const wk = agWeekRanges(anchorISO);
+    const re = /\b(this|next)\s+(weekend|week)\b/gi; let m; const seen = new Set();
+    while((m = re.exec(text))){
+      const phrase = m[0].toLowerCase(); if(seen.has(phrase)) continue; seen.add(phrase);
+      const nextWk = m[1].toLowerCase()==='next';
+      let startISO, endISO;
+      if(m[2].toLowerCase()==='weekend'){ endISO = nextWk ? wk.nextEnd : wk.thisEnd; startISO = agAddDays(endISO, -1); }
+      else { endISO = nextWk ? wk.nextEnd : wk.thisEnd; startISO = nextWk ? wk.nextStart : anchorISO; }
+      out.push({field, src, phrase, anchorISO, startISO, endISO, past: endISO < tISO, sentence: text.trim().slice(0,80)});
+    }
+  });
+  return out;
+}
 function buildLeadFacts(lead, transactions, comms, todayDate){
   const today = todayDate ? new Date(todayDate) : new Date(); today.setHours(0,0,0,0);
   const tISO = localTodayStr(today);
@@ -2435,6 +2528,15 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   }
   if(fu){ allowed.add(fu.dateISO); L.push('- Follow-up date (agent chose it): '+agDateWithRel(fu.dateISO, tISO)+(fu.past ? ' — PASSED' : ' — planned; the agent intends to reach out then')); basedOn.push('follow-up date'); }
   if(due && due.kind==='overdue') L.push('- OVERDUE: '+due.text);
+  // AG-125: time periods the notes named on an earlier day ("this weekend") — over once their last day has passed
+  const _periods = leadRelativePeriods(lead, today);
+  const _passed = _periods.filter(r => r.past);
+  _passed.forEach(r => {
+    L.push('- ⚠ PASSED TIME PERIOD: the '+r.src+' said "'+r.phrase+'" on '+fmtDowDate(r.anchorISO)+', which meant '+fmtDowDate(r.startISO)+' to '+fmtDowDate(r.endISO)+' — that is OVER ('+agDateWithRel(r.endISO, tISO)+'). Do NOT ask about it, offer it or treat it as upcoming; do not write "'+r.phrase+'". Ask whether they are still available and for new times.');
+  });
+  _periods.filter(r => !r.past && r.anchorISO!==tISO).forEach(r => {
+    L.push('- Time period from the '+r.src+': "'+r.phrase+'" (written '+fmtDowDate(r.anchorISO)+') = '+fmtDowDate(r.startISO)+' to '+fmtDowDate(r.endISO)+' — still upcoming; name the dates instead of the words.');
+  });
   // lease / contract / meetings / other dates from notes
   const groups = {lease:[], contract:[], meeting:[], 'past-event':[], other:[]};
   // dates the agent typed into the lead's own fields (Lease end, Contract deadlines) come first and win over notes
@@ -2479,6 +2581,7 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   const tl = leadTimelineQuotes(lead);
   if(tl.length) L.push('- Timeline wording (quote exactly, never reword as a "target"): '+tl.map(x => '"'+x+'"').join(', '));
   if(String(lead.notes||'').trim()) basedOn.splice(1, 0, 'notes');
+  if(String(lead.city||'').trim()) L.push('- City / location (entered on the lead): '+String(lead.city).trim());
   try { const pl = leadPlaceNames(lead, txs); if(pl.length) L.push('- Places (copy exactly): '+pl.join(', ')); } catch(e) {}
   if(txs.length) basedOn.push('transaction');
   // AG-110/113: relative wording the draft may copy, from dates that are actually on the record (not the default today/tomorrow padding).
@@ -2498,7 +2601,7 @@ function buildLeadFacts(lead, transactions, comms, todayDate){
   if(relLines.length) L.push('- Relative wording (copy exactly, never substitute "this"/"next"/"this week"): '+relLines.join('; '));
   const text = 'FACTS (computed by the app from this lead\'s record — the ONLY dates, people and appointments you may mention):\n'+L.join('\n');
   const ambiguousDates = dates.filter(r => r.ambiguous).map(r => ({phrase: r.phrase, dateISOs: (r.choices||[]).map(c => c.dateISO || c), choices: r.choices, confirmQuestion: r.confirmQuestion}));
-  return {text, basedOn: Array.from(new Set(basedOn)), allowedDates: allowed, meetingDates, ambiguousDates, allowedRel, timelines: tl, referral: ref, contact, stage: lead.stage, advanced: leadIsAdvancedStage(lead), firstName: leadGreetingName(lead), leadId: lead.id, followUp: fu, due, todayISO: tISO};
+  return {text, basedOn: Array.from(new Set(basedOn)), allowedDates: allowed, meetingDates, ambiguousDates, allowedRel, timelines: tl, passedPeriods: _passed, allowedPhones: leadAllowedPhones(lead, comms), referral: ref, contact, stage: lead.stage, advanced: leadIsAdvancedStage(lead), firstName: leadGreetingName(lead), leadId: lead.id, followUp: fu, due, todayISO: tISO};
 }
 // ── AG-100/101/102: whole-book date digest + call priority, computed in code for Ask AI ──
 function buildBookDigest(leads, transactions, commsMap, todayISO){
@@ -2698,6 +2801,15 @@ function validateAiText(text, facts, opts){
 
   // AG-110/113: relative timing words must come from FACTS. "this week" is not a stand-in for an
   // ambiguous "next Friday". "this Wednesday" is wrong when FACTS says "next Wednesday".
+  // AG-125: a time period named in the notes ("this weekend") that is already over must not come back as upcoming.
+  const stalePhrases = new Set();
+  (facts.passedPeriods||[]).forEach(r => {
+    const re = new RegExp('\\b'+String(r.phrase).replace(/\s+/g,'\\s+')+'\\b','i');
+    if(re.test(text)){
+      stalePhrases.add(String(r.phrase).toLowerCase());
+      issues.push({type:'stale-period', detail:'"'+r.phrase+'" was written on '+fmtDowDate(r.anchorISO)+' and meant '+fmtDowDate(r.startISO)+' to '+fmtDowDate(r.endISO)+' — that has passed; ask whether they are available again instead'});
+    }
+  });
   const allowedRel = new Set([...(facts.allowedRel||[])].map(x => String(x).toLowerCase()));
   const _REL_TIME_RE = /\b((?:this|next)\s+(?:week|weekend|sunday|monday|tuesday|wednesday|thursday|friday|saturday)|tomorrow|tonight|today)\b/gi;
   let rm; _REL_TIME_RE.lastIndex = 0;
@@ -2705,6 +2817,7 @@ function validateAiText(text, facts, opts){
   while((rm = _REL_TIME_RE.exec(text))){
     const phrase = rm[0].toLowerCase();
     if(seenRel.has(phrase)) continue; seenRel.add(phrase);
+    if(stalePhrases.has(phrase)) continue; // already reported as a passed period
     if(allowedRel.has(phrase)) continue;
     // A draft that already names BOTH sides of an ambiguous date may still mention the week; that's ok only
     // when it named both dates. Otherwise flag it.
@@ -2723,6 +2836,11 @@ function validateAiText(text, facts, opts){
     if(dm && _VAL_MON[dm[1].toLowerCase().slice(0,3)]!=null) iso = _valDateISO(_VAL_MON[dm[1].toLowerCase().slice(0,3)], parseInt(dm[2],10), null, tISO);
     else { const wm = phrase.match(/(this |next )?(sun|mon|tue|wed|thu|fri|sat)/i); if(wm) iso = localTodayStr(_weekdayDate(agISOToDate(tISO), _VAL_DOW[wm[2].toLowerCase()], (wm[1]||'').trim())); }
     if(iso && !facts.meetingDates.has(iso) && !facts.allowedDates.has(iso)) { const k='a'+iso; if(!seen.has(k)){ seen.add(k); issues.push({type:'appointment', detail:'"'+m[0].trim()+'" — no such appointment on the record'}); } }
+  }
+  // AG-127: a phone number that is not in the agent's profile / this lead's record is invented
+  if(facts.allowedPhones){
+    const badP = new Set();
+    String(text).replace(_PHONE_RE, m => { const k = _phoneKey(m); if(k && !facts.allowedPhones.has(k) && !badP.has(k)){ badP.add(k); issues.push({type:'phone', detail:'phone number '+m.trim()+' is not in your profile or on this lead\'s record — leave it out'}); } return m; });
   }
   const ref = facts.referral || {};
   const refOk = ref.isReferral && !(facts.contact && facts.contact.hadConversation);
@@ -3348,7 +3466,7 @@ function _triageHash(lead, comms, transactions) {
     latestComm ? (latestComm.status||'') : '',
     tx ? [tx.status, tx.deposit_due_date, tx.inspection_removal_date, tx.appraisal_removal_date, tx.loan_removal_date, tx.close_date].join('|') : '',
     // AG-089/090/097/098: re-decide when a date resolves differently, a lead becomes due/overdue, or a follow-up date changes
-    (() => { try { const t=new Date(); const du=leadDueInfo(lead, t); const fu=leadFollowUpInfo(lead, localTodayStr(t)); return 'v2|'+resolveLeadDates(lead, t).map(r=>(r.dateISO||'?')+(r.past?'p':'')).join(',') + (du ? '|'+du.kind+du.dateISO : '') + (fu ? '|fu'+fu.dateISO : ''); } catch(e) { return ''; } })(),
+    (() => { try { const t=new Date(); const du=leadDueInfo(lead, t); const fu=leadFollowUpInfo(lead, localTodayStr(t)); return 'v2|'+resolveLeadDates(lead, t).map(r=>(r.dateISO||'?')+(r.past?'p':'')).join(',') + (du ? '|'+du.kind+du.dateISO : '') + (fu ? '|fu'+fu.dateISO : '') + leadRelativePeriods(lead, t).map(r=>'|'+r.phrase+(r.past?'p':'')).join(''); } catch(e) { return ''; } })(),
     lead.source||'',
     'f|'+(lead.followUpDate||'')+'|'+(lead.leaseEnd||'')+'|'+(lead.referrer||'')+'|'+_normDeadlines(lead.contractDeadlines).map(d=>d.label+d.date).join(','),
   ];
@@ -4551,7 +4669,9 @@ function buildProtocolContext(lead, protocol, commHistory) {
   if (!result) return null;
   const { step, stepIdx, dueDate, stepAlreadyDone } = result;
   const total = protocol.steps.length;
-  const daysUntilDue = Math.ceil((dueDate - new Date()) / (1000*60*60*24));
+  // AG-124: whole LOCAL calendar days (localTodayStr), not hours/24 — Math.ceil on a time-of-day difference made a step
+  // due yesterday read "Due Today" for a whole extra day (and -0 === 0).
+  const daysUntilDue = daysBetweenLocal(localTodayStr(new Date()), localTodayStr(dueDate));
   const isOverdue = daysUntilDue < 0;
   const isDueToday = daysUntilDue === 0;
 
@@ -5006,7 +5126,20 @@ function getAgentSignature() {
   if(/^(independent|indep\.?|none|n\/?a|-+|\[.*\])$/i.test(brokerage) || brokerage.includes('@')) brokerage = '';
   const sig = name + (a.phone ? ' | ' + a.phone : '') + (brokerage ? ' | ' + brokerage : '');
   const intro = brokerage ? name + ' with ' + brokerage : name;
-  return { name, brokerage, sig, intro };
+  return { name, brokerage, sig, intro, phone: (a.phone ? String(a.phone).trim() : '') };
+}
+// AG-127: phone numbers are copied, never invented. The only numbers a draft may contain: the agent's own profile phone,
+// this lead's phone, and numbers written in this lead's notes / Next Step / logged messages.
+const _PHONE_RE = /(?:\+?1[\s.-]?)?\(?\b\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b/g;
+function _phoneKey(v){ const d = String(v||'').replace(/\D/g,''); return d.length>=10 ? d.slice(-10) : ''; }
+function leadAllowedPhones(lead, comms){
+  const set = new Set();
+  const add = v => { const k = _phoneKey(v); if(k) set.add(k); };
+  try { add(getAgentSignature().phone); } catch(e) {}
+  add(lead && lead.phone);
+  [lead && lead.notes, lead && lead.nextStep].forEach(t => { String(t||'').replace(_PHONE_RE, m => { add(m); return m; }); });
+  (comms||[]).forEach(c => { [c && c.body, c && c.summary, c && c.subject].forEach(t => { String(t||'').replace(_PHONE_RE, m => { add(m); return m; }); }); });
+  return set;
 }
 const AI_SIGNATURE_RULES = () => {
   const s = getAgentSignature();
@@ -5015,6 +5148,7 @@ const AI_SIGNATURE_RULES = () => {
 - TEXT MESSAGES (SMS) get NO signature or sign-off block (AG-019). When a text introduces the agent, use the FULL name "${s.name}" exactly (e.g. "Hi Faye, it's ${s.name}"), never a shortened first name alone (AG-045).
 - NEVER call the agent "Agntai" (that is the software), never use an email address as a name or brokerage, never write "independent" as a brokerage.
 - If the name is "[Your Name]", keep that placeholder exactly as written so the agent can fill it in.
+- ${s.phone ? 'The agent\'s phone number is "'+s.phone+'" (from their profile) — it is the ONLY phone number you may write for the agent.' : 'NO phone number is on file for the agent: leave the phone number OUT of the signature and the message. NEVER make up or guess a phone number.'} Never write any other phone number unless it is given in the data for this client.
 - ${s.brokerage ? 'The brokerage is "'+s.brokerage+'".' : 'No brokerage is set: do NOT mention any brokerage and NEVER write a placeholder like "[Brokerage]".'} Never output any other bracketed placeholder such as [Brokerage], [Company] or [Phone].`;
 };
 // ── AG-054: grounding rules shared by every AI writer ───────────────────────
@@ -5026,6 +5160,7 @@ const AI_FACT_RULES = `FACT RULES (critical — breaking these is worse than bei
 - If a "Last contact" date is given, the agent HAS been in contact with this client. Never say "no prior contact", "first contact" or "never contacted" in that case — say the details of that contact aren't logged instead.
 - Greet the client by the name given as the first name / greeting name. Never greet with an article like "The" — for an estate, trust or company use the full name given.
 - PLACE NAMES (AG-088): copy every city, neighborhood and street name EXACTLY as written in the data. Never swap it for a similar-sounding place (e.g. Tustin is NOT Tucson, Irvine is NOT Irving). If no place is given, don't name one.
+- Never invent a phone number. Use only the agent's profile phone and numbers given for this client; if none is on file, leave the phone out (AG-127).
 - Do not invent prices, dates, addresses, names, lenders or outcomes. Prefer a neutral phrasing like "coming up on Nov 4" over a guessed status.
 - NEVER leave a bracketed instruction or placeholder in the output (e.g. "[reflect back their criteria]", "[address]"). Fill it from the data (criteria, budget, area, homes toured/shared by address) or rewrite the sentence without it (AG-056).
 - Write plain, natural sentences. No redundant phrasing like "confirm your deposit is confirmed". If a deadline is overdue, say so clearly and ask for the specific thing needed (e.g. "Your deposit was due on <that date> — can you send the receipt today?", using the real date from the data) (AG-059).`;
@@ -5619,11 +5754,12 @@ function PipeTracker({leads,onFilter,shown,filtered}){
 
 // AG-047 helper (pure): Add Lead form → lead fields + follow-up scheduled task.
 function _addLeadFollowUp(f){
-  const {followUpDate, leaseEnd, referrer, ...fields} = f;
+  const {followUpDate, leaseEnd, referrer, city, ...fields} = f;
   const scheduledTasks = [];
   // structured fields (saved to their own columns once the migration is applied; ignored by the save before that)
   if(_normISODate(leaseEnd)) fields.leaseEnd = _normISODate(leaseEnd);
   if(String(referrer||'').trim()) fields.referrer = String(referrer).trim();
+  if(leadCityReady() && String(city||'').trim()) fields.city = String(city).trim(); // AG-128: only once the column exists
   if(followUpDate && /^\d{4}-\d{2}-\d{2}$/.test(followUpDate)){
     fields.followUpDate = followUpDate;
     const when = new Date(followUpDate+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
@@ -5634,7 +5770,7 @@ function _addLeadFollowUp(f){
   return {fields, scheduledTasks};
 }
 function AddModal({onClose,onAdd}){
-  const [f,setF]=useState({name:'',phone:'',email:'',source:'',type:'Buyer',stage:'New',notes:'',nextStep:'',followUpDate:'',leaseEnd:'',referrer:''}); // AG-092: Source starts empty every time the form opens (was always 'Referral')
+  const [f,setF]=useState({name:'',phone:'',email:'',source:'',type:'Buyer',stage:'New',notes:'',nextStep:'',followUpDate:'',leaseEnd:'',referrer:'',city:''}); // AG-092: Source starts empty every time the form opens (was always 'Referral')
   const [tags,setTags]=useState([]);
   const set=(k,v)=>{if(k==='type')setF(x=>({...x,type:v,stage:STAGE_MAP[v][0]}));else setF(x=>({...x,[k]:v}));};
   const sub=()=>{
@@ -5679,6 +5815,7 @@ function AddModal({onClose,onAdd}){
           React.createElement('div',{className:'fg'},React.createElement('label',{className:'fl'},'Lease end'),React.createElement('input',{className:'fi',type:'date','data-testid':'add-lease-end',value:f.leaseEnd,onChange:e=>set('leaseEnd',e.target.value)})),
           React.createElement('div',{className:'fg'},React.createElement('label',{className:'fl'},'Referrer'),React.createElement('input',{className:'fi','data-testid':'add-referrer',placeholder:'Who referred them (optional)',value:f.referrer,onChange:e=>set('referrer',e.target.value)}))
         ),
+        leadCityReady() && React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'City / location'),React.createElement('input',{className:'fi','data-testid':'add-city',placeholder:'e.g. Irvine (optional)',value:f.city,onChange:e=>set('city',e.target.value)})),
         React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'Notes'),React.createElement('textarea',{className:'fi',placeholder:'Budget, timeline, motivation...',value:f.notes,onChange:e=>set('notes',e.target.value),rows:3})),
         React.createElement('div',{className:'fg fw'},React.createElement('label',{className:'fl'},'Tags'),React.createElement(TagInput,{tags,onChange:setTags}))
       ),
@@ -6270,9 +6407,17 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       const lead=leads.find(l=>l.id===tx.lead_id);
       if(!lead||!tx.lead_id) return;
       if(done.includes(lead.id)) return;
-      // Don't dup if we already have a task for this lead
-      if(finalTasks.some(t => t.leadId === lead.id)) return;
       const leaseEndDiff=Math.ceil((new Date(tx.close_date)-new Date(todayStr))/(1000*60*60*24));
+      // Don't dup if we already have a task for this lead — but AG-126: a lease ending in 0–3 days is attached to that card, not lost
+      const _have = finalTasks.find(t => t.leadId === lead.id);
+      if(_have){
+        if(leaseEndDiff>=0 && leaseEndDiff<=3 && !(_have.textDeadlines||[]).some(x => x.isLease)){
+          const _w = new Date(tx.close_date).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
+          _have.textDeadlines = [...(_have.textDeadlines||[]), {id: tx.id+'-lease-expiry', isLease:true, when:_w, diff:leaseEndDiff, text:'Lease ends'}];
+          _have.pinned = true;
+        }
+        return;
+      }
       if(leaseEndDiff>30||leaseEndDiff<-30) return;
       const priority=leaseEndDiff<=0?'critical':leaseEndDiff<=14?'urgent':leaseEndDiff<=30?'today':'followup';
       const action=leaseEndDiff<0
@@ -6341,6 +6486,19 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       });
     });
 
+    // AG-126: choose the card headline with the call-priority tiers (AG-100): a contract deadline or lease end due in 0–3 days
+    // ranks ABOVE an overdue lead. Such a card leads with that deadline; the overdue note stays on the card, one line down.
+    finalTasks.forEach(t => {
+      if(t.isTextDeadline || !t.overdue) return;
+      const hot = (t.textDeadlines||[]).filter(x => x.diff>=0 && x.diff<=3).sort((a,b)=>a.diff-b.diff)[0];
+      if(!hot) return;
+      const head = (hot.isLease ? 'Lease ends' : hot.text)+' '+hot.when.replace(/, \d{4}$/,'')+(hot.diff===0 ? ' (today)' : ' ('+hot.diff+' day'+(hot.diff===1?'':'s')+')');
+      t.headlineWas = t.label;
+      t.label = head;
+      t.textDeadlines = t.textDeadlines.filter(x => x!==hot);
+      t.headlineDeadline = true;
+      if(t.priority!=='critical') t.priority = 'critical';
+    });
     // Normalize date punctuation in every task's visible text, including AI
     // decisions cached before the formatter fix ("Nov 4 ,2026", "Nov 29 2026").
     finalTasks.forEach(t => {
@@ -6387,6 +6545,7 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       });
     });
 
+    try { window._TODAY_LISTED = new Set(finalTasks.map(t => t.leadId)); } catch(e) {} // AG-124: the lead page asks what Today lists
     const order={critical:0,urgent:1,today:2,followup:3};
     return finalTasks.sort((a,b)=>{
       // Closest-to-closing group floats to the top, ordered by deal stage rank
@@ -8720,13 +8879,7 @@ function LeadList({leads,transactions,onSel,onUpd,onAdd,onAddSphere,onDelete,onI
         React.createElement('button',{
           style:{display:'flex',alignItems:'center',gap:5,background:'#f3f2f0',color:exportJustClicked?'#065f46':'#1a1916',border:'1px solid '+(exportJustClicked?'#065f46':'#e8e6e2'),borderRadius:6,padding:'8px 14px',fontSize:13,fontWeight:500,fontFamily:'inherit',cursor:'pointer'},
           onClick:()=>{
-            const headers=['Name','Type','Stage','Phone','Email','Source','Last Contact','Notes','Tags'];
-            const rows=leads.map(l=>[
-              l.name,l.type,l.stage,l.phone,l.email,l.source,l.lastContact,
-              l.notes||'',
-              (l.tags||[]).join('; ')
-            ]);
-            const csv=toCsv(headers, rows);
+            const csv=leadsToCsv(leads);
             const blob=new Blob([csv],{type:'text/csv'});
             const url=URL.createObjectURL(blob);
             const a=document.createElement('a');
@@ -9261,12 +9414,11 @@ function ProtocolCard({lead, onUpd}) {
   }
 
   // Protocol active — show current step card
-  const _wait = leadFollowUpHold(lead, new Date(), []); // AG-105: consistent with Today
-  const timingClass = _wait ? 'upcoming' : pCtx?.isOverdue ? 'overdue' : pCtx?.isDueToday ? 'today' : 'upcoming';
-  const timingText = _wait ? '📅 Follow-up '+fmtDowDate(_wait.dateISO)
-    : pCtx?.isOverdue
-    ? '⚠️ Overdue — '+Math.abs(pCtx.daysUntilDue)+' days late'
-    : pCtx?.isDueToday ? '🔴 Due today'
+  const _ts = leadTimingState(lead, pCtx, new Date()); // AG-105/124: the same rule as Today
+  const timingClass = _ts.state==='overdue' ? 'overdue' : _ts.state==='today' ? 'today' : 'upcoming';
+  const timingText = _ts.state==='wait' ? '📅 Follow-up '+fmtDowDate(_ts.dateISO)
+    : _ts.state==='overdue' ? '⚠️ Overdue — '+(_ts.days||0)+' day'+((_ts.days||0)===1?'':'s')+' late'
+    : _ts.state==='today' ? '🔴 Due today'
     : pCtx ? '📅 '+pCtx.timingLabel
     : '✅ Protocol complete';
 
@@ -9356,18 +9508,69 @@ function ProtocolCard({lead, onUpd}) {
 
 // Small contract-deadlines editor for the lead page: rows of label + date (saved to leads.contract_deadlines).
 // These show on the Calendar with the same kind/label as every other contract deadline.
+// AG-118: a date can only be SAVED when it is a complete, plausible date. A date input that is still being typed
+// (12/11/yyyy with the year half-typed) reports "" or year 0002/0020/0202 — those must never be written, and "" must
+// never clear a saved date (only an explicit ✕ clears).
+function _plausibleISODate(v){
+  const t = _normISODate(v); if(!t) return '';
+  const [y,m,d] = t.split('-').map(Number);
+  if(y < 2000 || y > 2100) return '';
+  const dt = new Date(y, m-1, d);
+  return (dt.getFullYear()===y && dt.getMonth()===m-1 && dt.getDate()===d) ? t : '';
+}
+// One date input for every lead-page date field. Enter saves, blur saves, a finished change saves a moment later
+// (so the picker works without a blur). All three go through one commit, which skips anything already saved —
+// no double save — and skips empty/partial values. Escape cancels. The input keeps its own draft, so a re-render
+// or a reload of the lead never replaces what is being typed.
+function DateCommitInput({value, onCommit, onDone, testid, className, style, autoFocus, debounceMs}){
+  const [draft,setDraft]=useState(value||'');
+  const lastRef=useRef(value||''); const focusRef=useRef(!!autoFocus); const timerRef=useRef(null);
+  const commitRef=useRef(onCommit); commitRef.current=onCommit;
+  const inputRef=useRef(null);
+  useEffect(()=>{ if(!focusRef.current){ setDraft(value||''); lastRef.current=value||''; } },[value]);
+  useEffect(()=>()=>{ if(timerRef.current) clearTimeout(timerRef.current); },[]);
+  const flush=(raw)=>{
+    if(timerRef.current){ clearTimeout(timerRef.current); timerRef.current=null; }
+    const iso=_plausibleISODate(raw);
+    if(!iso || iso===lastRef.current) return false; // empty / partial / already saved → write nothing
+    lastRef.current=iso; commitRef.current && commitRef.current(iso); return true;
+  };
+  return React.createElement('input',{type:'date',ref:inputRef,className,style,'data-testid':testid,value:draft,autoFocus:!!autoFocus,
+    onFocus:()=>{ focusRef.current=true; },
+    onChange:e=>{ const raw=e.target.value; setDraft(raw);
+      if(timerRef.current){ clearTimeout(timerRef.current); timerRef.current=null; }
+      if(_plausibleISODate(raw) && _plausibleISODate(raw)!==lastRef.current) timerRef.current=setTimeout(()=>{ timerRef.current=null; flush(raw); }, debounceMs==null?700:debounceMs); },
+    onKeyDown:e=>{
+      if(e.key==='Enter'){ e.preventDefault(); flush(e.target.value); if(!_plausibleISODate(e.target.value)) setDraft(lastRef.current); focusRef.current=false; onDone && onDone(); }
+      else if(e.key==='Escape'){ if(timerRef.current){ clearTimeout(timerRef.current); timerRef.current=null; } setDraft(lastRef.current); focusRef.current=false; onDone && onDone(); }
+    },
+    onBlur:e=>{ focusRef.current=false; flush(e.target.value); if(!_plausibleISODate(e.target.value)) setDraft(lastRef.current); /* a partial entry snaps back to the saved date — it is never saved as blank */ onDone && onDone(); }});
+}
+// "✓ Saved" / "Couldn't save" next to a field for a couple of seconds
+function useSaveFlash(){
+  const [msg,setMsg]=useState(null); const tRef=useRef(null);
+  useEffect(()=>()=>{ if(tRef.current) clearTimeout(tRef.current); },[]);
+  const run=async(key,fn)=>{
+    let ok=true;
+    try { const r=await fn(); if(r===false) ok=false; } catch(e){ ok=false; console.error('Save failed', e); }
+    setMsg({key,ok}); if(tRef.current) clearTimeout(tRef.current); tRef.current=setTimeout(()=>setMsg(null),2500);
+    return ok;
+  };
+  const el=(key)=> (msg && msg.key===key) ? React.createElement('span',{role:'status','data-testid':'saved-flash',style:{fontSize:11,marginLeft:6,color:msg.ok?'#1a6b4a':'#b91c1c',fontWeight:600}}, msg.ok?'✓ Saved':"⚠ Couldn't save — try again") : null;
+  return {run, el};
+}
+
 const _DEADLINE_LABELS = ['Inspection Deadline','Appraisal Deadline','Loan Deadline','Deposit Due','Contingency Deadline','Closing'];
 function LeadDeadlinesEditor({lead,onUpd}){
-  // Local rows so a parent re-render (or a stale leads-changed reload) cannot
-  // wipe a date the agent just typed. defaultValue inputs remounted from an
-  // older lead.contractDeadlines were the usual "it didn't stick until I retyped" cause,
-  // along with saving only on blur (the date picker can fire change after blur with a
-  // still-empty value). Save a complete date on change and on blur; ignore partial values.
+  // Rows are local state, so a re-render or a stale leads-changed reload cannot wipe a date being typed.
+  // Dates go through DateCommitInput: only a complete, plausible date is saved (never "" or a half-typed year).
   const fromLead = _normDeadlines(lead.contractDeadlines);
   const [rows,setRows]=useState(fromLead);
   const [label,setLabel]=useState('');const [date,setDate]=useState('');
   const rowsRef=React.useRef(rows); rowsRef.current=rows;
   const leadRef=React.useRef(lead); leadRef.current=lead;
+  const onUpdRef=React.useRef(onUpd); onUpdRef.current=onUpd;
+  const flash=useSaveFlash();
   React.useEffect(()=>{
     const sig=d=>(d.label||'')+'@'+(d.date||'');
     const incoming=_normDeadlines(lead.contractDeadlines);
@@ -9375,43 +9578,32 @@ function LeadDeadlinesEditor({lead,onUpd}){
     const pending=pendStore[lead.id];
     if(pending!=null){
       const norm=_normDeadlines(pending);
-      if(norm.map(sig).join('|')===incoming.map(sig).join('|')){
-        delete pendStore[lead.id];
-        setRows(incoming);
-        return;
-      }
-      setRows(norm);
-      return;
+      if(norm.map(sig).join('|')===incoming.map(sig).join('|')){ delete pendStore[lead.id]; setRows(incoming); return; }
+      setRows(norm); return;
     }
     setRows(incoming);
   },[lead.id, fromLead.map(d=>(d.label||'')+'@'+(d.date||'')).join('|')]);
   const save = (next) => {
     setRows(next);
     if(typeof window!=='undefined') window._PENDING_DEADLINES = {...(window._PENDING_DEADLINES||{}), [lead.id]: next};
-    onUpd({...(leadRef.current||lead), contractDeadlines: next});
+    return flash.run('dl',()=>onUpdRef.current({...(leadRef.current||lead), contractDeadlines: next}));
   };
-  const setRowDate = (i, raw) => {
-    const v=_normISODate(raw);
-    if(!v) return; // partial date (e.g. "2026-12") is not written
-    const cur=rowsRef.current;
-    if(v===(cur[i]&&cur[i].date)) return;
-    save(cur.map((x,j)=>j===i?{...x,date:v}:x));
-  };
-  const add = () => { const iso=_normISODate(date); if(!iso) return; save([...(rowsRef.current||[]),{label:(label||'').trim()||'Deadline', type:'', date:iso}]); setLabel(''); setDate(''); };
+  const setRowDate = (i, iso) => { const cur=rowsRef.current; if(!cur[i] || cur[i].date===iso) return; save(cur.map((x,j)=>j===i?{...x,date:iso}:x)); };
+  const add = () => { const iso=_plausibleISODate(date); if(!iso) return; save([...(rowsRef.current||[]),{label:(label||'').trim()||'Deadline', type:'', date:iso}]); setLabel(''); setDate(''); };
   const inp = {fontSize:12.5,padding:'5px 8px',border:'1px solid #e8e6e2',borderRadius:6,fontFamily:'inherit'};
   return React.createElement('div',{'data-testid':'contract-deadlines',style:{background:'white',border:'1px solid #e8e6e2',borderRadius:10,padding:'12px 16px',marginBottom:16}},
-    React.createElement('div',{style:{fontSize:10,fontWeight:600,letterSpacing:'0.8px',textTransform:'uppercase',color:'#6b6760',marginBottom:8}},'Contract deadlines'),
+    React.createElement('div',{style:{fontSize:10,fontWeight:600,letterSpacing:'0.8px',textTransform:'uppercase',color:'#6b6760',marginBottom:8}},'Contract deadlines',flash.el('dl')),
     rows.length===0 && React.createElement('div',{style:{fontSize:12.5,color:'#a09d98',marginBottom:8}},'None yet. Add an inspection, appraisal, loan or closing date.'),
     ...rows.map((d,i)=>React.createElement('div',{key:i,style:{display:'flex',gap:8,alignItems:'center',marginBottom:6}},
-      React.createElement('input',{style:{...inp,flex:1},value:d.label||agKindLabel('contract', d.type),list:'ag-deadline-labels',onChange:e=>{const v=e.target.value; setRows(cur=>cur.map((x,j)=>j===i?{...x,label:v}:x));},onBlur:e=>{const v=e.target.value.trim(); const cur=rowsRef.current; const prev=(d.label||agKindLabel('contract', d.type)); if(v!==prev) save(cur.map((x,j)=>j===i?{...x,label:v||'Deadline'}:x));}}),
-      React.createElement('input',{type:'date','data-testid':'deadline-date-'+i,style:inp,value:d.date||'',onChange:e=>setRowDate(i,e.target.value),onBlur:e=>setRowDate(i,e.target.value)}),
+      React.createElement('input',{style:{...inp,flex:1},value:d.label||agKindLabel('contract', d.type),list:'ag-deadline-labels',onChange:e=>{const v=e.target.value; setRows(cur=>cur.map((x,j)=>j===i?{...x,label:v}:x));},onBlur:e=>{const v=e.target.value.trim(); const cur=rowsRef.current; const prev=(fromLead[i]&&(fromLead[i].label||agKindLabel('contract', fromLead[i].type)))||''; if(v && v!==prev) save(cur.map((x,j)=>j===i?{...x,label:v}:x)); else if(!v) setRows(cur=>cur.map((x,j)=>j===i?{...x,label:prev||'Deadline'}:x));}}),
+      React.createElement(DateCommitInput,{testid:'deadline-date-'+i,style:inp,value:d.date||'',onCommit:iso=>setRowDate(i,iso)}),
       React.createElement('button',{title:'Remove',onClick:()=>save((rowsRef.current||[]).filter((_,j)=>j!==i)),style:{background:'none',border:'none',cursor:'pointer',color:'#6b6760',fontSize:14}},'✕')
     )),
     React.createElement('datalist',{id:'ag-deadline-labels'},..._DEADLINE_LABELS.map(l=>React.createElement('option',{key:l,value:l}))),
     React.createElement('div',{style:{display:'flex',gap:8,alignItems:'center'}},
       React.createElement('input',{style:{...inp,flex:1},placeholder:'Label (e.g. Inspection Deadline)',list:'ag-deadline-labels',value:label,onChange:e=>setLabel(e.target.value)}),
-      React.createElement('input',{type:'date',style:inp,value:date,onChange:e=>setDate(e.target.value)}),
-      React.createElement('button',{onClick:add,disabled:!_normISODate(date),style:{...inp,background:'#1a6b4a',color:'white',border:'none',cursor:_normISODate(date)?'pointer':'not-allowed',opacity:_normISODate(date)?1:0.5}},'+ Add')
+      React.createElement('input',{type:'date',style:inp,value:date,onChange:e=>setDate(e.target.value),onKeyDown:e=>{ if(e.key==='Enter'){ e.preventDefault(); add(); } }}),
+      React.createElement('button',{onClick:add,disabled:!_plausibleISODate(date),style:{...inp,background:'#1a6b4a',color:'white',border:'none',cursor:_plausibleISODate(date)?'pointer':'not-allowed',opacity:_plausibleISODate(date)?1:0.5}},'+ Add')
     )
   );
 }
@@ -9420,7 +9612,14 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
   const [eStg,setEStg]=useState(false);const [eTyp,setETyp]=useState(false);const [eDt,setEDt]=useState(false);const [eNt,setENt]=useState(false);const [eNS,setENS]=useState(false);
   // eP/eE: inline edit state for phone/email when missing — clicking "+ Add phone/email" opens these
   const [eP,setEP]=useState(false);const [eE,setEE]=useState(false);
-  const [eFU,setEFU]=useState(false);const [eLE,setELE]=useState(false);const [eRF,setERF]=useState(false); // follow-up date / lease end / referrer inline edits
+  const [eFU,setEFU]=useState(false);const [eLE,setELE]=useState(false);const [eRF,setERF]=useState(false);const [eCT,setECT]=useState(false); // follow-up date / lease end / referrer inline edits
+  // AG-118: always save from the newest copy of the lead (never a render-time snapshot), and show "✓ Saved"
+  const leadRef=useRef(lead); leadRef.current=lead;
+  const onUpdRef=useRef(onUpd); onUpdRef.current=onUpd;
+  const flash=useSaveFlash();
+  const saveFollowUp=(iso)=>flash.run('fu',()=>onUpdRef.current(leadWithFollowUp(leadRef.current,iso)));
+  const saveLeaseEnd=(iso)=>flash.run('le',()=>onUpdRef.current({...leadRef.current,leaseEnd:iso}));
+  const saveLastContact=(iso)=>flash.run('lc',()=>onUpdRef.current({...leadRef.current,lastContact:iso}));
   const [ntv,setNtv]=useState(lead.notes);const [nsv,setNsv]=useState(lead.nextStep);
   const [genNS,setGenNS]=useState(false);
   const [completedSteps,setCompletedSteps]=useState(lead.completedSteps||[]);
@@ -9908,8 +10107,9 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
             : React.createElement('button',{className:`ep spl p-${p}`,onClick:()=>setEStg(true)},lead.stage,' ✎')
         ),
         React.createElement('div',{className:'hf'},React.createElement('span',{className:'hfl'},'Last Contact'),
-          eDt?React.createElement('input',{type:'date',className:'iinp',defaultValue:(lead.lastContact||'').slice(0,10),onBlur:e=>{onUpd({...lead,lastContact:e.target.value});setEDt(false);},autoFocus:true})
-          :React.createElement('button',{className:'ed',onClick:()=>setEDt(true)},fmt(lead.lastContact),' ✎')
+          eDt?React.createElement(DateCommitInput,{className:'iinp',testid:'edit-last-contact',value:(lead.lastContact||'').slice(0,10),autoFocus:true,onCommit:saveLastContact,onDone:()=>setEDt(false)})
+          :React.createElement('button',{className:'ed',onClick:()=>setEDt(true)},fmt(lead.lastContact),' ✎'),
+          flash.el('lc')
         ),
         // AG-098: follow-up date on the lead page — from the follow_up_date field when set, else the Follow-up task. Click to edit.
         (()=>{ const fu=leadFollowUpInfo(lead);
@@ -9917,24 +10117,36 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
           return React.createElement('div',{className:'hf','data-testid':'lead-followup'},React.createElement('span',{className:'hfl'},'Follow-up'),
             eFU
               ? React.createElement('span',{style:{display:'inline-flex',gap:6,alignItems:'center'}},
-                  React.createElement('input',{type:'date',className:'iinp','data-testid':'edit-followup',defaultValue:fu?fu.dateISO:'',autoFocus:true,
-                    onBlur:e=>{ const v=e.target.value; setEFU(false); if(v!==(fu?fu.dateISO:'')) onUpd(leadWithFollowUp(lead,v)); }}),
-                  fu && React.createElement('button',{className:'ed',title:'Clear follow-up date',onMouseDown:e=>{e.preventDefault(); setEFU(false); onUpd(leadWithFollowUp(lead,''));}},'✕'))
-              : React.createElement('button',{className:'ed',style:{color:fu&&fu.past?'#dc2626':undefined},onClick:()=>setEFU(true)},shown,' ✎')); })(),
+                  React.createElement(DateCommitInput,{className:'iinp',testid:'edit-followup',value:fu?fu.dateISO:'',autoFocus:true,onCommit:saveFollowUp,onDone:()=>setEFU(false)}),
+                  // the ONLY way to clear: an explicit ✕ (a blank or half-typed date never clears)
+                  fu && React.createElement('button',{className:'ed','data-testid':'clear-followup',title:'Clear follow-up date',onMouseDown:e=>{e.preventDefault(); setEFU(false); saveFollowUp('');}},'✕'))
+              : React.createElement('button',{className:'ed',style:{color:fu&&fu.past?'#dc2626':undefined},onClick:()=>setEFU(true)},shown,' ✎'),
+            flash.el('fu')); })(),
         // Lease end + Referrer: editable once the database has the new columns
         leadColsReady() && (()=>{ const le=_normISODate(lead.leaseEnd); const sugg=le?null:leadLeaseFromNotes(lead); return React.createElement('div',{className:'hf','data-testid':'lead-lease-end'},React.createElement('span',{className:'hfl'},'Lease end'),
           eLE
-            ? React.createElement('input',{type:'date',className:'iinp','data-testid':'edit-lease-end',defaultValue:le,autoFocus:true,onBlur:e=>{ const v=e.target.value; setELE(false); if(v!==le) onUpd({...lead,leaseEnd:v}); }})
+            ? React.createElement('span',{style:{display:'inline-flex',gap:6,alignItems:'center'}},
+                React.createElement(DateCommitInput,{className:'iinp',testid:'edit-lease-end',value:le,autoFocus:true,onCommit:saveLeaseEnd,onDone:()=>setELE(false)}),
+                le && React.createElement('button',{className:'ed','data-testid':'clear-lease-end',title:'Clear lease end',onMouseDown:e=>{e.preventDefault(); setELE(false); saveLeaseEnd('');}},'✕'))
             : React.createElement('span',{style:{display:'inline-flex',gap:6,alignItems:'center',flexWrap:'wrap'}},
                 React.createElement('button',{className:'ed',onClick:()=>setELE(true)},le ? fmtDowDate(le)+' ('+agRelWords(le, localTodayStr(new Date()))+')' : (sugg ? fmtDowDate(sugg.dateISO,{year:true})+' (from notes)' : '—'),' ✎'),
                 // AG-109: a lease date found in the notes is only a suggestion until the agent confirms it
-                !le && sugg && React.createElement('button',{className:'bs','data-testid':'confirm-lease-suggestion',title:'Save this lease end date on the lead',style:{padding:'2px 8px',fontSize:11},onClick:()=>onUpd({...lead,leaseEnd:sugg.dateISO})},'✓ Use '+fmtDowDate(sugg.dateISO,{year:true})))); })(),
+                !le && sugg && React.createElement('button',{className:'bs','data-testid':'confirm-lease-suggestion',title:'Save this lease end date on the lead',style:{padding:'2px 8px',fontSize:11},onClick:()=>saveLeaseEnd(sugg.dateISO)},'✓ Use '+fmtDowDate(sugg.dateISO,{year:true})),
+                flash.el('le'))); })(),
         leadColsReady() && React.createElement('div',{className:'hf','data-testid':'lead-referrer'},React.createElement('span',{className:'hfl'},'Referrer'),
           eRF
             ? React.createElement('input',{type:'text',className:'iinp','data-testid':'edit-referrer',defaultValue:lead.referrer||'',placeholder:'Who referred them',autoFocus:true,
                 onBlur:e=>{ const v=e.target.value.trim(); setERF(false); if(v!==String(lead.referrer||'')) onUpd({...lead,referrer:v}); },
                 onKeyDown:e=>{ if(e.key==='Enter') e.target.blur(); if(e.key==='Escape'){ setERF(false); } }})
-            : React.createElement('button',{className:'ed',onClick:()=>setERF(true)},lead.referrer||'—',' ✎'))
+            : React.createElement('button',{className:'ed',onClick:()=>setERF(true)},lead.referrer||'—',' ✎')),
+        // AG-128: City / location — only once the leads.city column exists
+        leadCityReady() && React.createElement('div',{className:'hf','data-testid':'lead-city'},React.createElement('span',{className:'hfl'},'City'),
+          eCT
+            ? React.createElement('input',{type:'text',className:'iinp','data-testid':'edit-city',defaultValue:lead.city||'',placeholder:'City / location',autoFocus:true,
+                onBlur:e=>{ const v=e.target.value.trim(); setECT(false); if(v!==String(lead.city||'')) flash.run('ct',()=>onUpdRef.current({...leadRef.current,city:v})); },
+                onKeyDown:e=>{ if(e.key==='Enter') e.target.blur(); if(e.key==='Escape'){ setECT(false); } }})
+            : React.createElement('button',{className:'ed',onClick:()=>setECT(true)},lead.city||'—',' ✎'),
+          flash.el('ct'))
       )
     ),
     leadColsReady() && React.createElement(LeadDeadlinesEditor,{lead,onUpd}),
@@ -9951,11 +10163,11 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
       const CHAN_ICONS = {email:'✉️', sms:'💬', call:'📞', note:'📝'};
       const chanIcon = CHAN_ICONS[pCtx.channel] || '📋';
       const chanLabel = {email:'Email',sms:'Text',call:'Call',note:'Note'}[pCtx.channel] || 'Action';
-      const _wait = leadFollowUpHold(lead, new Date(), []); // AG-105: same wait rule as Today — never "Due Today" here while Today is waiting
-      const timing = _wait ? {label:'📅 Follow-up '+fmtDowDate(_wait.dateISO), bg:'#f8f7f5', color:'#6b6760', border:'#e8e6e2'}
-                   : pCtx.isOverdue ? {label:'⚠️ Overdue', bg:'#fef2f2', color:'#dc2626', border:'#fca5a5'}
-                   : pCtx.isDueToday ? {label:'🔴 Due Today', bg:'#fef2f2', color:'#dc2626', border:'#fca5a5'}
-                   : pCtx.daysUntilDue<=2 ? {label:'🟡 Due Soon', bg:'#fff7ed', color:'#d97706', border:'#fed7aa'}
+      const _ts = leadTimingState(lead, pCtx, new Date()); // AG-105/124: same rule as Today — "Due Today" here only when Today lists the lead
+      const timing = _ts.state==='wait' ? {label:'📅 Follow-up '+fmtDowDate(_ts.dateISO), bg:'#f8f7f5', color:'#6b6760', border:'#e8e6e2'}
+                   : _ts.state==='overdue' ? {label:'⚠️ Overdue', bg:'#fef2f2', color:'#dc2626', border:'#fca5a5'}
+                   : _ts.state==='today' ? {label:'🔴 Due Today', bg:'#fef2f2', color:'#dc2626', border:'#fca5a5'}
+                   : (pCtx.daysUntilDue>0 && pCtx.daysUntilDue<=2) ? {label:'🟡 Due Soon', bg:'#fff7ed', color:'#d97706', border:'#fed7aa'}
                    : {label:'📅 Upcoming', bg:'#f8f7f5', color:'#6b6760', border:'#e8e6e2'};
       return React.createElement('div',{
         style:{background:'white',border:'1px solid #1a6b4a',borderRadius:10,padding:'16px 20px',marginBottom:16,boxShadow:'0 1px 3px rgba(26,107,74,0.08)'}
@@ -13643,9 +13855,21 @@ function OpenHouseView({user,db,leads,onAddLead}){
   );
 }
 
-function LeadCaptureEmailView({user,db,meta}){
+// AG-129: the capture webhook (supabase/functions/mailgun-webhook) stores NO source marker on the lead (source stays empty →
+// shown as "Other"); what it does write is a fixed notes layout. This recognises exactly that layout, read-only.
+const _CAPTURE_NOTES_RE = /^Property Type:[^\n]*\nLocation:[^\n]*\nBudget:[^\n]*\nDetails:/;
+function leadLooksEmailCaptured(l){ return !!l && _CAPTURE_NOTES_RE.test(String(l.notes||'')); }
+function recentEmailCapturedLeads(leads, n){
+  return (leads||[]).filter(leadLooksEmailCaptured).slice().sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))).slice(0, n||8);
+}
+const CAPTURE_SAMPLE_EMAIL = {
+  subject: 'Question about 3-bedroom homes in Irvine',
+  body: 'Hi,\n\nMy name is Jamie Rivera and I saw your name on a listing. We are looking for a 3-bedroom house in Irvine, budget around $850,000, and would like to see a few this month.\n\nYou can reach me at jamie.rivera@example.com or (949) 555-0142.\n\nThanks,\nJamie',
+};
+function LeadCaptureEmailView({user,db,meta,leads,onOpenLead}){
   const {useState}=React;
   const [copied,setCopied]=useState(false);
+  const [sampleCopied,setSampleCopied]=useState(false);
   const inboundEmail=meta?.unique_email||'';
 
   const copyToClipboard=()=>{
@@ -13737,6 +13961,38 @@ function LeadCaptureEmailView({user,db,meta}){
         )
       )
     ),
+
+    // AG-129: sample email (copy only — nothing is sent from here)
+    React.createElement('div',{'data-testid':'capture-sample',style:{background:'white',border:'1px solid #e8e6e2',borderRadius:10,padding:18,marginBottom:28}},
+      React.createElement('div',{style:{fontSize:15,fontWeight:700,color:'#1a1916',marginBottom:6}},'Try it with a sample email'),
+      React.createElement('div',{style:{fontSize:12,color:'#6b6760',lineHeight:1.6,marginBottom:10}},'Agntai does not send anything from this page. Copy the sample, paste it into a new email in your own mail app, send it to your address above, and the lead is created in your CRM.'),
+      React.createElement('div',{style:{background:'#f8f7f5',borderRadius:8,padding:'10px 12px',fontSize:12,lineHeight:1.6,whiteSpace:'pre-wrap',fontFamily:'monospace',color:'#1a1916'}},'To: '+(inboundEmail||'(your capture address)')+'\nSubject: '+CAPTURE_SAMPLE_EMAIL.subject+'\n\n'+CAPTURE_SAMPLE_EMAIL.body),
+      React.createElement('div',{style:{display:'flex',gap:8,alignItems:'center',marginTop:10}},
+        React.createElement('button',{'data-testid':'copy-sample',onClick:()=>{ try{ navigator.clipboard.writeText('Subject: '+CAPTURE_SAMPLE_EMAIL.subject+'\n\n'+CAPTURE_SAMPLE_EMAIL.body); }catch(e){} setSampleCopied(true); setTimeout(()=>setSampleCopied(false),2000); },
+          style:{padding:'7px 14px',background:'white',color:'#1a6b4a',border:'1px solid #1a6b4a',borderRadius:6,fontSize:12,fontWeight:600,cursor:'pointer',fontFamily:'inherit'}}, sampleCopied?'✓ Copied':'📋 Copy sample email')
+      ),
+      React.createElement('div',{style:{fontSize:12,color:'#6b6760',lineHeight:1.6,marginTop:12}},
+        React.createElement('b',null,'You should get a lead like: '),'Jamie Rivera · jamie.rivera@example.com · (949) 555-0142 · Type Buyer · Stage New. The notes read "Property Type: house, Location: Irvine, Budget: around $850,000, Details: …". If the AI cannot find a name or email it saves "Unknown Lead" / "unknown@example.com" and puts the whole email in Details.')
+    ),
+
+    // AG-129: how duplicates are handled — read from the capture function (supabase/functions/mailgun-webhook)
+    React.createElement('div',{'data-testid':'capture-duplicates',style:{background:'#fff7ed',border:'1px solid #fed7aa',borderRadius:10,padding:18,marginBottom:28}},
+      React.createElement('div',{style:{fontSize:13,fontWeight:600,color:'#9a3412',marginBottom:6}},'Duplicates'),
+      React.createElement('div',{style:{fontSize:12,color:'#7c2d12',lineHeight:1.6}},
+        'Today there is no duplicate check. Every email creates a NEW lead, even if the same person (or the same email, forwarded twice) is already in your CRM. Nothing is merged or updated, so if you forward the same inquiry twice you will get two leads — delete the extra one from the Leads list. Leads created this way have no "Email" source label; their notes start with "Property Type / Location / Budget / Details".')
+    ),
+
+    // AG-129: recent leads that came in through this address (recognised by the notes layout; read-only)
+    (()=>{ const recent=recentEmailCapturedLeads(leads,8); return React.createElement('div',{'data-testid':'capture-recent',style:{background:'white',border:'1px solid #e8e6e2',borderRadius:10,padding:18,marginBottom:28}},
+      React.createElement('div',{style:{fontSize:15,fontWeight:700,color:'#1a1916',marginBottom:6}},'Recent leads created from email'),
+      recent.length===0
+        ? React.createElement('div',{style:{fontSize:12,color:'#6b6760',lineHeight:1.6}},'None yet. Leads show up here when their notes use the capture layout (Property Type / Location / Budget / Details).')
+        : recent.map(l=>React.createElement('div',{key:l.id,'data-testid':'capture-recent-row',style:{display:'flex',gap:10,alignItems:'center',padding:'6px 0',borderTop:'1px solid #f0efed',fontSize:12.5}},
+            React.createElement('button',{onClick:()=>onOpenLead&&onOpenLead(l.id),style:{background:'none',border:'none',color:'#1a6b4a',fontWeight:600,cursor:'pointer',padding:0,fontFamily:'inherit',fontSize:12.5}},l.name||'Unknown Lead'),
+            React.createElement('span',{style:{color:'#6b6760',flex:1,minWidth:0,overflow:'hidden',textOverflow:'ellipsis'}},l.email||''),
+            React.createElement('span',{style:{color:'#a09d98'}},l.createdAt?fmtDowDate(localTodayStr(new Date(l.createdAt))):''))),
+      React.createElement('div',{style:{fontSize:11,color:'#a09d98',marginTop:8}},'Matched by the notes layout the capture function writes, because it does not store a source for these leads.')
+    ); })(),
 
     // Find in profile section
     React.createElement('div',{style:{background:'#f0faf5',border:'1px solid #bbf0d8',borderRadius:10,padding:18}},
@@ -14156,10 +14412,12 @@ function App(){
           // Same for contract deadlines — a leads-changed reload must not overwrite a date just typed.
           const pend=window._PENDING_NEXT_STEP||{};
           const pendDL=window._PENDING_DEADLINES||{};
-          setLeads((Object.keys(pend).length||Object.keys(pendDL).length) ? data.map(l=>{
+          const pendF=window._PENDING_FIELDS||{};
+          setLeads((Object.keys(pend).length||Object.keys(pendDL).length||Object.keys(pendF).length) ? data.map(l=>{
             let x=l;
             if(pend[l.id]!==undefined) x={...x,nextStep:pend[l.id]};
             if(pendDL[l.id]!==undefined) x={...x,contractDeadlines:pendDL[l.id]};
+            if(pendF[l.id]){ ['followUpDate','leaseEnd','lastContact'].forEach(k=>{ if(pendF[l.id][k]!==undefined) x={...x,[k]:pendF[l.id][k]}; }); }
             return x;
           }) : data);
           // Also refresh communications for the updated leads
@@ -14233,15 +14491,20 @@ function App(){
       return saved;
     }));
     if(nsEdit){ window._PENDING_NEXT_STEP={...(window._PENDING_NEXT_STEP||{}),[u.id]:u.nextStep}; }
+    // AG-118: while this save is in flight, a leads-changed reload must not put the old follow-up / lease end / last contact back
+    window._PENDING_FIELDS={...(window._PENDING_FIELDS||{}),[u.id]:{followUpDate:u.followUpDate,leaseEnd:u.leaseEnd,lastContact:u.lastContact}};
     const dlEdit=u.contractDeadlines!==undefined;
     if(dlEdit){ window._PENDING_DEADLINES={...(window._PENDING_DEADLINES||{}),[u.id]:_normDeadlines(u.contractDeadlines)}; }
     setSaving(true);
-    try { await dbSaveLead(u, {withNextStep:nsEdit}); }
+    let _ok=true;
+    try { _ok = (await dbSaveLead(u, {withNextStep:nsEdit})) !== false; }
     finally {
       if(nsEdit && window._PENDING_NEXT_STEP){ delete window._PENDING_NEXT_STEP[u.id]; }
       if(dlEdit && window._PENDING_DEADLINES){ delete window._PENDING_DEADLINES[u.id]; }
+      if(window._PENDING_FIELDS){ delete window._PENDING_FIELDS[u.id]; }
       setSaving(false);
     }
+    return _ok;
   };
   const add=async l=>{
     // Default sphere contacts to category B when first added
@@ -14296,9 +14559,7 @@ function App(){
       showToast('Preparing CSV export...');
       const {data:leads} = await db.from('leads').select('*').eq('agent_id', user.id);
       if (!leads?.length) return showToast('No leads to export','error');
-      const headers=['Name','Email','Phone','Type','Stage','Source','Tags','Notes','Last Contact'];
-      const rows=leads.map(l=>[l.name,l.email||'',l.phone||'',l.type,l.stage,l.source,(l.tags||[]).join('; '),l.notes||'',l.lastContact||'']);
-      const csvContent=toCsv(headers, rows);
+      const csvContent=leadsToCsv(leads.map(leadFromDbRowForExport));
       const csv='﻿'+csvContent;
       const blob=new Blob([csv],{type:'text/csv;charset=utf-8'});
       const url=URL.createObjectURL(blob);
@@ -14488,7 +14749,7 @@ function App(){
         })
         :view==='transactions'?React.createElement(TransactionView,{leads,user,startWithLead:txStartLead,onStartDone:()=>setTxStartLead(null),onUpdate:()=>dbLoadTransactions().then(d=>setTransactions(d||[]))})
         :view==='open-houses'?React.createElement(OpenHouseView,{user,db,leads,onAddLead:add})
-        :view==='lead-capture-email'?React.createElement(LeadCaptureEmailView,{user,db,meta:user?.user_metadata||{}})
+        :view==='lead-capture-email'?React.createElement(LeadCaptureEmailView,{user,db,meta:user?.user_metadata||{},leads,onOpenLead:id=>{setSelId(id);setView('crm');}})
         :view==='integrations'?React.createElement(IntegrationsView,{user,db,handleExportData})
         :view==='assistant'?React.createElement(AIAssistantView,{leads,transactions,communications,dataReady:dbReady,onGoToLead:(leadId)=>{setSelId(leadId);setView('crm');}})
         :sel?React.createElement(LeadErrorBoundary,{key:sel.id,leadId:sel.id,onBack:()=>setSelId(null),onReloaded:l=>setLeads(prev=>prev.map(x=>x.id===l.id?l:x))},React.createElement(LeadDetail,{lead:sel,onBack:()=>setSelId(null),onUpd:upd,onDelete:del,transactions,onTx:()=>setView('transactions'),onStartTx:lead=>{setTxStartLead(lead);setView('transactions');},onAskAI:(lead,prompt)=>{window._PENDING_AI_PROMPT={leadId:lead.id,leadName:lead.name,prompt};setView('assistant');}}))
