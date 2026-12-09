@@ -1187,6 +1187,33 @@ async function dbAddScheduledTask(leadId, task) {
   return newTask;
 }
 
+// AG-132: "Add to calendar" on a contract date from a note (e.g. "appraisal Fri Dec 11") also saves it as a CONTRACT DEADLINE
+// on the lead (the same list as the lead page's Contract deadlines), when that column exists. Duplicates (same label + date,
+// or the same date under the same kind) are skipped. A brand-new lead may still be saving, so retry briefly until the row exists.
+async function dbAddContractDeadlines(leadId, items){
+  if(!leadColsReady()) return false; // before the Dec-3 columns exist, only the calendar event is created
+  for(let attempt=0; attempt<4; attempt++){
+    const lead = await dbLoadLead(leadId);
+    if(lead){
+      const cur = _normDeadlines(lead.contractDeadlines);
+      const norm = x => String(x||'').trim().toLowerCase();
+      const add = [];
+      (items||[]).forEach(it => {
+        const date = _normISODate(it && it.date); if(!date) return;
+        const label = String((it && it.label) || 'Deadline').trim();
+        if([...cur, ...add].some(c => c.date===date && norm(agDeadlineLabel(c.label || agKindLabel('contract', c.type)))===norm(agDeadlineLabel(label)))) return;
+        add.push({label, type:'', date});
+      });
+      if(!add.length) return true;
+      const ok = await dbSaveLead({...lead, contractDeadlines:[...cur, ...add]});
+      try { window.dispatchEvent(new CustomEvent('lead-updated', {detail:{leadId}})); } catch(e) {}
+      return ok !== false;
+    }
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  return false;
+}
+
 async function dbUpdateScheduledTask(leadId, taskId, patch) {
   const lead = await dbLoadLead(leadId);
   if(!lead) return false;
@@ -2417,6 +2444,40 @@ function leadContactInfo(lead, comms, todayISO){
   const hadConversation = !!last || inbound.length>0 || _HAD_CONVO_RE.test(notes) || _GONE_QUIET_RE.test(notes);
   return {lastISO: last, neverContacted: !last && !c.length, goneQuiet, hadConversation, unanswered, inboundCount: inbound.length, outboundCount: outbound.length};
 }
+// AG-130: when does a New lead clearly need attention TODAY? Only when it is fresh (added today or yesterday, never
+// contacted, no follow-up planned) — or something real is due (leadDueInfo: follow-up / next step / task / saved protocol
+// step, a contract or lease date within 3 days, a reply waiting). An older New lead with no dates is NOT due or critical.
+function leadIsFreshNew(lead, comms, todayDate){
+  try {
+    if(!lead || !/^(new|lead)$/i.test(String(lead.stage||'').trim()) || !lead.createdAt) return false;
+    const c = new Date(lead.createdAt); if(isNaN(c)) return false;
+    const t = localTodayStr(todayDate || new Date());
+    const age = daysBetweenLocal(localTodayStr(c), t);
+    if(age < 0 || age > 1) return false; // added today (0) or yesterday (1), local dates
+    const ci = leadContactInfo(lead, comms||[], t);
+    if(!ci.neverContacted || ci.hadConversation) return false;
+    const fu = leadFollowUpInfo(lead, t); if(fu && !fu.past) return false;
+    return true;
+  } catch(e) { return false; }
+}
+// A New lead with nothing to say "today": not fresh, never contacted, no dates, no deal, no urgency words.
+function leadIsUnscheduledNew(lead, comms, transactions, todayDate){
+  try {
+    if(!lead || !/^(new|lead)$/i.test(String(lead.stage||'').trim())) return false;
+    const d = todayDate || new Date(); const t = localTodayStr(d);
+    if(leadIsFreshNew(lead, comms, d)) return false;
+    const ci = leadContactInfo(lead, comms||[], t);
+    if(!ci.neverContacted || ci.hadConversation || ci.inboundCount>0) return false;
+    if(leadFollowUpInfo(lead, t)) return false;
+    if(leadDueInfo(lead, d)) return false;
+    if((transactions||[]).some(x => x && x.lead_id===lead.id)) return false;
+    if((lead.scheduledTasks||[]).some(x => x && x.dueDate && !_TASK_CLOSED.includes(String(x.status||'').toLowerCase()) && x.status!=='dismissed')) return false;
+    if(_normISODate(lead.leaseEnd) || _normDeadlines(lead.contractDeadlines).length) return false;
+    if(/\b(today|tonight|asap|urgent|immediately|right away|this afternoon|this morning)\b/i.test(String(lead.notes||'')+' '+String(lead.nextStep||''))) return false;
+    if(resolveLeadDates(lead, d).some(r => r.dateISO && r.kind!=='past-event' && daysBetweenLocal(t, r.dateISO) >= -45 && daysBetweenLocal(t, r.dateISO) <= 3)) return false;
+    return true;
+  } catch(e) { return false; }
+}
 // Timeline wording to quote exactly (AG-104: "before February 2027" must not become "a February 2027 target").
 function leadTimelineQuotes(lead){
   const notes = String((lead && lead.notes)||'') + ' ' + String((lead && lead.nextStep)||'');
@@ -3578,7 +3639,8 @@ When to use each decision:
 ACTION when:
   • Lead replied to the agent and the ball is in the agent's court — respond today.
   • Transaction deadline within 3 days — surface it.
-  • Fresh new lead never contacted (last contact: "never") — first outreach today, warm and brief. ONLY when the stage is New/Contacted, no FOLLOW-UP PLANNED date is set, and the notes don't show an earlier conversation (AG-096/098).
+  • Fresh new lead never contacted (last contact: "never") — first outreach today, warm and brief. ONLY when the stage is New/Contacted, no FOLLOW-UP PLANNED date is set, and the notes don't show an earlier conversation (AG-096/098). Priority "critical"/"urgent" ONLY if the lead was added today or yesterday; an older New lead with no dates is priority "followup" (AG-130).
+  • Never use priority "critical" just because a lead is New. Critical = overdue, due today, a contract or lease date within 3 days, or a lead waiting on the agent's reply.
   • The lead card says "OVERDUE" (the agent's Next Step / follow-up date has passed) — ALWAYS action, priority "critical"; say it is overdue by N days, copying the date (AG-097).
   • Lead's note explicitly says "do X today" or similar.
   • Past outbound was marked "No Answer" and 2+ days have passed — follow-up with new angle.
@@ -4672,8 +4734,13 @@ function buildProtocolContext(lead, protocol, commHistory) {
   // AG-124: whole LOCAL calendar days (localTodayStr), not hours/24 — Math.ceil on a time-of-day difference made a step
   // due yesterday read "Due Today" for a whole extra day (and -0 === 0).
   const daysUntilDue = daysBetweenLocal(localTodayStr(new Date()), localTodayStr(dueDate));
-  const isOverdue = daysUntilDue < 0;
-  const isDueToday = daysUntilDue === 0;
+  // AG-130: a protocol that was only AUTO-ASSIGNED for display (nothing saved, started "now") has no real schedule — its
+  // "Step 1, day 0" is never "due today" by itself. Due/critical only for a fresh new lead; otherwise it is "not scheduled".
+  const _implicit = !!lead._autoProtocol;
+  const freshNew = _implicit && leadIsFreshNew(lead, commHistory, new Date());
+  const unscheduled = _implicit && !freshNew;
+  const isOverdue = !unscheduled && daysUntilDue < 0;
+  const isDueToday = !unscheduled && daysUntilDue === 0;
 
   // Fill draft template with what we know
   const agent = window._AGENT;
@@ -4700,7 +4767,9 @@ function buildProtocolContext(lead, protocol, commHistory) {
     timingLabel: step.timingLabel,
     channel: step.channel,
     objective: step.objective,
-    priority: step.priority,
+    priority: unscheduled ? 'followup' : step.priority,
+    unscheduled,
+    freshNew,
     draft,
     fallback: step.fallbackIfNoResponse,
     dueDate: localTodayStr(dueDate),
@@ -4837,6 +4906,12 @@ function autoAssignProtocol(lead, commHistory, transactions) {
   return mappedProtocol || 'new_lead';
 }
 
+// AG-130: the lead as the screen should see it with an auto-assigned (unsaved) protocol. The marker is NOT part of the
+// assignment (that gets saved elsewhere) — it only tells buildProtocolContext the schedule is implicit. A lease-renewal
+// start is back-dated from the real lease end, so it IS a real schedule.
+function withAutoProtocol(lead, assignment){
+  return {...lead, ...assignment, _autoProtocol: assignment.activeProtocolId !== 'lease_renewal'};
+}
 // Apply auto-assignment to a lead — returns updated lead fields or null if no change
 function getAutoProtocolAssignment(lead, commHistory, transactions) {
   const protocolId = autoAssignProtocol(lead, commHistory, transactions);
@@ -5557,7 +5632,7 @@ function genProtocolTasks(leads, protocolComms, transactions) {
     if (!lead.activeProtocolId || !getProtocolById(lead.activeProtocolId)) {
       const assignment = getAutoProtocolAssignment(lead, commHistory, transactions);
       if (assignment) {
-        effectiveLead = {...lead, ...assignment};
+        effectiveLead = withAutoProtocol(lead, assignment);
         // NOTE: We do NOT call dbSaveLead here — that would trigger on every render
         // Auto-assignment is applied visually; it persists when the agent takes an action
       }
@@ -5575,7 +5650,8 @@ function genProtocolTasks(leads, protocolComms, transactions) {
     const priority = priorityMap[pCtx.priority] || 'today';
 
     // Timing badge for the label
-    const timingBadge = pCtx.isOverdue
+    const timingBadge = pCtx.unscheduled ? '📅 No date set'
+      : pCtx.isOverdue
       ? '⚠️ Overdue'
       : pCtx.isDueToday ? '🔴 Today'
       : pCtx.daysUntilDue <= 2 ? '🟡 Soon'
@@ -5605,6 +5681,8 @@ function genProtocolTasks(leads, protocolComms, transactions) {
       timingBadge,
       draftText: pCtx.draft,
       stepAlreadyDone: pCtx.stepAlreadyDone,
+      unscheduled: !!pCtx.unscheduled, // AG-130: no follow-up date / not started — listed, but not "due today"
+      freshNew: !!pCtx.freshNew,
       fallback: pCtx.fallback,
       aiInstruction: pCtx.aiInstruction,
     });
@@ -6164,6 +6242,18 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
     runTriage();
   }, [triageReady, leads, triageLoaded, triageRunning, runTriage]);
 
+  // AG-133: a lead added (or imported) after today's scan is planned automatically — no need to click "Refresh scan".
+  // Only the new leads are decided (existing decisions are the baseline). Each lead id is tried once per page load, so a
+  // lead the AI cannot place never causes a loop; the "Refresh scan" button and the "added since this scan" note remain.
+  const _autoScanTried = React.useRef({});
+  React.useEffect(() => {
+    if(!triageReady || !triageLoaded || triageRunning || triageError) return;
+    const missing = (leads||[]).filter(l => l && !l.isDemo && !(triageMap||{})[l.id] && !_autoScanTried.current[l.id]);
+    if(!missing.length) return;
+    const tm = setTimeout(() => { missing.forEach(l => { _autoScanTried.current[l.id] = true; }); runTriage(); }, 1200);
+    return () => clearTimeout(tm);
+  }, [triageReady, triageLoaded, triageRunning, triageError, leads, triageMap, runTriage]);
+
   // When triage returns "action" decisions with drafts, pre-populate aiContent so
   // the card shows the AI's draft immediately (no need to click ✨ AI Write again).
   React.useEffect(() => {
@@ -6334,7 +6424,9 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
         // AI suggests a specific action — build a task from it
         // AG-088/091: place-name guard + referral check on the AI's draft (also covers cached decisions)
         decision = applyPlaceGuard({...decision}, lead, transactions, ['draftText','subject','task','reason']);
-        const prio = decision.priority || 'today';
+        let prio = decision.priority || 'today';
+        // AG-130: an older New lead with no dates is never critical / urgent / "do today" just for being New
+        if(['critical','urgent','today'].includes(prio) && leadIsUnscheduledNew(lead, commsMap[lead.id], transactions, d)) prio = 'followup';
         const ch = decision.channel || 'sms';
         const iconByCh = {sms:'💬', email:'✉️', call:'📞', note:'📝'};
         const iconByPrio = {critical:'🔴', urgent:'🟠', today:'🟡', followup:'🟢'};
@@ -6378,7 +6470,13 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
       const why = due.text;
       const odLabel = due.kind==='overdue' ? agOverdueLabel(due.dateISO, todayStr) : null;
       if(existing) {
-        if(due.kind==='today') existing.dueToday = why;
+        if(due.kind==='today'){
+          // AG-131: the card says WHAT is due today (date + reason); AG-130: and it is never left in the "not scheduled" tier
+          existing.dueToday = why; existing.dueTodayISO = due.dateISO; existing.pinned = true;
+          const _ns = String(lead.nextStep||'').trim(); existing.dueTodayNote = (_ns && /follow-up|next step/i.test(why)) ? _ns.slice(0,90) : '';
+          if(existing.priority==='followup') existing.priority = 'today';
+          if(existing.unscheduled){ existing.unscheduled = false; existing.timingBadge = '📌 Due today'; }
+        }
         else { existing.overdue = odLabel; existing.overdueWhy = why; if(existing.priority!=='critical') existing.priority = 'critical'; }
         return;
       }
@@ -6394,6 +6492,7 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
         label: (due.kind==='today' ? 'Due today — ' : odLabel+' — ') + ((lead.nextStep||'').trim() || why),
         action: why + '. Kept on Today even though the AI scan didn\'t pick it — use ✨ AI Write for a message.',
         dueToday: due.kind==='today' ? why : undefined,
+        dueTodayISO: due.kind==='today' ? due.dateISO : undefined,
         overdue: odLabel, overdueWhy: due.kind==='overdue' ? why : undefined,
         draftText: '',
       });
@@ -7023,6 +7122,9 @@ function TodayView({leads,transactions,communications,onSel,onTx,onUpd,onAskAI})
             React.createElement('div',{className:'tc2-act'},t.action),
             // AG-097: overdue Next Step / follow-up, worked out in code
             t.overdue&&t.overdueWhy&&!String(t.label||'').startsWith(t.overdue)&&React.createElement('div',{'data-testid':'overdue-label',style:{marginTop:5,fontSize:11,fontWeight:600,color:'#dc2626'}},'⏰ '+t.overdueWhy),
+            // AG-131: the follow-up / next step due TODAY — date + reason, like the overdue line above
+            t.dueToday&&React.createElement('div',{'data-testid':'due-today-label',style:{marginTop:5,fontSize:11,fontWeight:600,color:'#b45309'}},'📌 '+t.dueToday+(t.dueTodayISO?' — '+fmtDowDate(t.dueTodayISO):'')+(t.dueTodayNote?' · '+t.dueTodayNote:'')),
+            t.unscheduled&&!t.dueToday&&React.createElement('div',{'data-testid':'unscheduled-note',style:{marginTop:5,fontSize:11,color:'#6b6760'}},'No follow-up date set — not due today. Set a date on the lead page, or use ✨ AI Write to reach out.'),
             // AG-093–104 fix 5: what the card is based on
             _cardBasedOn&&React.createElement('div',{'data-testid':'based-on',style:{marginTop:4,fontSize:10.5,color:'#a09d98'}},_cardBasedOn),
             (t.textDeadlines||[]).map(dl=>React.createElement('div',{key:dl.id,style:{marginTop:5,fontSize:11,fontWeight:600,color:dl.diff<=3?'#dc2626':'#b45309'}},
@@ -9419,6 +9521,7 @@ function ProtocolCard({lead, onUpd}) {
   const timingText = _ts.state==='wait' ? '📅 Follow-up '+fmtDowDate(_ts.dateISO)
     : _ts.state==='overdue' ? '⚠️ Overdue — '+(_ts.days||0)+' day'+((_ts.days||0)===1?'':'s')+' late'
     : _ts.state==='today' ? '🔴 Due today'
+    : (pCtx && pCtx.unscheduled) ? '📅 Not scheduled'
     : pCtx ? '📅 '+pCtx.timingLabel
     : '✅ Protocol complete';
 
@@ -10155,7 +10258,7 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
       let effLead = lead;
       if(!lead.activeProtocolId || !getProtocolById(lead.activeProtocolId)){
         const a = getAutoProtocolAssignment(lead, [], transactions);
-        if(a) effLead = {...lead, ...a};
+        if(a) effLead = withAutoProtocol(lead, a);
       }
       const protocol = getProtocolById(effLead.activeProtocolId);
       const pCtx = protocol ? buildProtocolContext(effLead, protocol, []) : null;
@@ -10167,6 +10270,7 @@ function LeadDetail({lead,onBack,onUpd,onDelete,transactions,onTx,onStartTx,onAs
       const timing = _ts.state==='wait' ? {label:'📅 Follow-up '+fmtDowDate(_ts.dateISO), bg:'#f8f7f5', color:'#6b6760', border:'#e8e6e2'}
                    : _ts.state==='overdue' ? {label:'⚠️ Overdue', bg:'#fef2f2', color:'#dc2626', border:'#fca5a5'}
                    : _ts.state==='today' ? {label:'🔴 Due Today', bg:'#fef2f2', color:'#dc2626', border:'#fca5a5'}
+                   : pCtx.unscheduled ? {label:'📅 Not scheduled', bg:'#f8f7f5', color:'#6b6760', border:'#e8e6e2'}
                    : (pCtx.daysUntilDue>0 && pCtx.daysUntilDue<=2) ? {label:'🟡 Due Soon', bg:'#fff7ed', color:'#d97706', border:'#fed7aa'}
                    : {label:'📅 Upcoming', bg:'#f8f7f5', color:'#6b6760', border:'#e8e6e2'};
       return React.createElement('div',{
@@ -13532,6 +13636,12 @@ function DateConfirmStack() {
         });
       } catch(e) { console.warn('Failed to save task:', e); }
     }
+    // AG-132: a contract date (appraisal / inspection / loan / deposit / closing …) is also saved on the lead as a Contract deadline
+    try {
+      const dl = chosen.filter(m => agDateKind(m.sentence, 'notes')==='contract' && m.dateISO)
+        .map(m => ({label: agKindLabel('contract', m.sentence, m.phrase), date: m.dateISO}));
+      if(dl.length) await dbAddContractDeadlines(card.leadId, dl);
+    } catch(e) { console.warn('[AG-132] contract deadline save failed', e); }
     // Suppress the rejected ones so we don't pester next save
     const rejected = card.matches.filter((m,i) => m.ambiguous ? !(card.ambChoice||{})[i] : !card.selected.has(i));
     try { window.dispatchEvent(new CustomEvent('leads-changed')); } catch(e) {}
